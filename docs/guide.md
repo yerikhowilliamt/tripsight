@@ -1,0 +1,186 @@
+# Developer Guide: TripSight
+
+**Version:** 1.0 (draft) · **Date:** 2026-12-02 · **Status:** Written before any code exists. Sections marked **Planned** describe what the first milestones will add. The task that adds a command replaces its Planned entry with the real command, copied from `package.json` or the Compose file. When this guide and the scripts disagree, the scripts are right and the guide is corrected.
+
+## 1. Project Overview
+
+TripSight is a public, read-only dashboard for the punctuality of Dutch rail services. It is built on the Rijden de Treinen archive (2019 onward, about 180M stops) and on its own capture of the OVapi GTFS-Realtime feed. Every month it reconciles the live capture against the archive. Each document answers a different question:
+
+| Question | Document |
+|---|---|
+| What it does and why | [PRD](prd.md) |
+| How it is built | [System Design](system-design.md) |
+| The schema | [ERD](erd.md) |
+| Why the big decisions went the way they did | [ADRs](adrs/README.md) |
+| What the domain words mean | [Glossary](glossary.md) |
+| How it looks | [Design System](design.md) |
+
+## 2. Getting Started
+
+**Current state:** there is no code yet. Only the documents above exist.
+
+**Prerequisites:**
+- Node.js 24 LTS and npm.
+- Docker with Docker Compose v2. Tests and local runs need it.
+- git.
+- About 10 GB of free disk for a local sample: a few archive months plus one static GTFS file. A full local backfill needs an estimated 60 GB or more.
+
+**Setup (Planned)**, filled in by the first milestone:
+1. `npm ci` at the repository root, which installs every workspace.
+2. Copy `.env.example` to `.env` and fill in the values from the variables table below.
+3. `docker compose up -d` starts PostgreSQL + PostGIS and Redis.
+4. Run the migrations through the `packages/db` script.
+5. Start `api`, `worker` and `web` in development mode.
+6. Load one sample month through the admin endpoint or a CLI script.
+
+**Environment variables (Planned names).** `.env.example` lists them all with safe placeholder values. Real values are never committed.
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `DATABASE_URL` | api, worker | PostgreSQL connection string |
+| `REDIS_URL` | api, worker | Redis connection string for BullMQ |
+| `ADMIN_TOKEN` | api | Bearer token for `/admin/*`. A secret |
+| `WEB_ORIGIN` | api | The allowed CORS origin of the web app |
+| `API_BASE_URL` | web | The API's base URL |
+| `FEED_USER_AGENT` | worker | The User-Agent sent to OVapi. Names TripSight and a project URL, never a personal email |
+| `FILE_CACHE_DIR` | worker | Where downloaded archive and GTFS files are cached |
+
+## 3. Project Structure
+
+Planned layout (System Design §4):
+
+```
+apps/
+  api/           NestJS HTTP app: public read endpoints, admin endpoints
+  worker/        NestJS standalone app: BullMQ processors, the live-poll scheduler
+  web/           Next.js dashboard
+packages/
+  contracts/     zod schemas for API requests and responses, shared by api and web
+  db/            Kysely database types, SQL migrations, shared SQL
+docs/            The documents listed in §1
+docker-compose.yml   Local stack; production uses the same services (ADR-0007)
+```
+
+## 4. Tech Stack
+
+| Technology | Used for |
+|---|---|
+| TypeScript (strict) | All code |
+| NestJS | `api` (HTTP) and `worker` (standalone application context) |
+| PostgreSQL 17 + PostGIS | All data: tables partitioned by month, station geometry |
+| Kysely + `pg` | Type-safe SQL. Migrations through Kysely's `Migrator` ([ADR-0005](adrs/0005-kysely-and-sql-migrations-instead-of-prisma.md)) |
+| `pg-copy-streams` | Bulk loads through `COPY` |
+| BullMQ + Redis 7 | Job queues and the 30-second poll scheduler ([ADR-0006](adrs/0006-bullmq-for-job-queues.md)) |
+| `gtfs-realtime-bindings` | Decoding the GTFS-Realtime protobuf |
+| zod | Validating input at trust boundaries, and the shared contracts |
+| pino, prom-client | Structured logs and Prometheus metrics |
+| Next.js, MapLibre GL, ECharts, shadcn/ui + Tailwind | The dashboard |
+| Jest + Testcontainers (`postgis/postgis`) | Unit and integration tests against a real database |
+| Docker Compose, Caddy, Grafana Alloy | Local and production runtime, TLS, shipping telemetry |
+| GitHub Actions, GHCR | CI and container images |
+
+Every package in this table is a dependency still to be added. Adding each one needs the project owner's approval in the task that introduces it.
+
+## 5. Conventions
+
+**Code:**
+- TypeScript `strict`. No `any` and no non-null `!` assertions. Narrow the type, or validate the value.
+- Validate input at every trust boundary with zod: HTTP input, environment variables, CSV rows, decoded feed messages.
+- All SQL goes through Kysely or its `sql` template, with bound parameters. Never build SQL by joining strings.
+- The `admin` module only enqueues jobs and reads run state; it never loads data itself. The `stats` module only reads (ADR-0004).
+- Never correct source data. A row that breaks a rule gets a Data Quality Flag (ERD, `data_quality_rule`). Adding a rule means a new migration and a new `DQ-` ID.
+- Time:
+  - Timestamps are stored as `timestamptz`.
+  - `operating_day` is a `date` in Europe/Amsterdam, with GTFS semantics (glossary: Operating Day).
+  - Never derive an operating day from a timestamp's UTC date.
+- Delays are stored in the unit the source gives: minutes in the archive, seconds in live data. Conversion happens only in rollups and reconciliation.
+- Use the glossary's terms in code, in identifiers and in the interface, for example `observation`, not `liveRecord`.
+- No leftover `console.log`. Log through pino, with a run or job ID.
+- No `TODO`: mark an accepted shortcut with `shortcut: <the limit>, <when to upgrade>`. No skipped or weakened tests.
+
+**Naming:**
+- Database: singular `snake_case` table names, as in the ERD.
+- Files: `kebab-case.ts`. NestJS classes follow the NestJS suffixes (`*.module.ts`, `*.service.ts`, `*.controller.ts`, `*.processor.ts`).
+- Migrations: Kysely's timestamp-prefixed file names, each with a short description.
+
+**Commits:**
+- Conventional Commits: `type: subject`, with the task ID in parentheses at the end, for example `feat: load archive chunks idempotently (M1.3)`.
+- Types: `feat`, `fix`, `test`, `docs`, `chore`, `refactor`, `perf`, `ci`.
+
+**Branches** follow the same scheme as the author's other projects:
+- `main`: what is deployed.
+- `dev`: the integration branch.
+- `feature/<milestone>-<slug>`, for example `feature/m1-archive-ingestion`.
+
+Creating a branch, like every other git write, needs the project owner's go-ahead.
+
+## 6. Workflow
+
+**Planning and building:**
+- Work is planned per milestone and built one task at a time.
+- Each task has acceptance criteria, and its plan is approved before any code is written.
+- A milestone closes only after its full regression suite passes.
+
+**Approvals:** these changes need the project owner's explicit approval:
+- new or upgraded dependencies;
+- schema changes beyond the ERD;
+- changes to admin access, CORS or rate limits;
+- CI changes;
+- anything run against production;
+- destructive operations;
+- git writes.
+
+An approval covers only the items it names.
+
+**Reviews:** independent reviewers check each task in a fresh context. The blind-spot audit runs on a different model from the one that built the task.
+
+**Pull requests:** there is no PR review process yet, because there is a single author. Planned: a PR from the feature branch into `dev` once a milestone is closed, and from `dev` into `main` for a release.
+
+## 7. Running & Testing
+
+**Planned commands.** The scripts do not exist yet; the first milestone adds them with these names:
+
+| Script (root `package.json`) | Does |
+|---|---|
+| `npm run dev` | Starts `api`, `worker` and `web` in watch mode, against the Compose services |
+| `npm run lint` | ESLint across workspaces |
+| `npm run typecheck` | `tsc --noEmit` across workspaces |
+| `npm test` | Unit tests |
+| `npm run test:integration` | Integration tests with Testcontainers (Docker must be running) |
+| `npm run db:migrate` | Applies pending migrations |
+| `npm run build` | Builds every workspace |
+
+**Testing rules:**
+- Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.
+- Concurrency claims, such as "polls never overlap" or "a resumed run never double-loads", need tests that force the interleaving with explicit barriers, never sleeps or races left to chance.
+- External effects (the archive download, the feed HTTP request, a crash in the middle of a chunk) are tested by injecting the fault at the boundary.
+- Time-zone logic is tested on the switches to and from daylight saving time, and on services that cross midnight.
+- Performance claims are written up with `EXPLAIN (ANALYZE, BUFFERS)` output and the size of the dataset they were measured on.
+
+## 8. Common Pitfalls
+
+- **The 1440-minute delay.**
+  - The archive has stops with delays of exactly 1440 minutes on trains that cross midnight. They are artefacts, not real delays: DQ-001 flags them.
+  - If your own code produces one, the bug is in how it derives the operating day.
+- **`trip_id` is not a train number.**
+  - Live data and the static GTFS use GTFS IDs. The train number comes from `trips.txt` `trip_short_name`, and the station code comes from `stops.txt` `zone_id` (`IFF:<code>`, uppercased).
+  - Unmapped entries go to `live_unmapped`; never drop them.
+- **A partitioned table needs its partition.**
+  - There is no default partition, so inserting a row for a month without one fails.
+  - Archive runs create the partitions for their period, and a monthly job creates them for observations.
+- **`ON CONFLICT DO NOTHING` hides re-published data.** A corrected archive file does not update rows that already exist (ERD OQ-3). Reloading a month is a destructive operation that needs approval.
+- **Be polite to OVapi.** Never poll faster than every 30 s. Always send `If-None-Match` and the configured User-Agent. The feed's terms allow it to block clients that misbehave.
+- **The static GTFS is about 280 MB zipped and about 1.3 GB unzipped for `stop_times.txt` alone.** TripSight never reads `stop_times.txt`. Stream the zip and read only `agency`, `routes`, `trips` and `stops`.
+- **Production runs on Arm.** The Oracle Ampere VM is `linux/arm64`, so images must be built for that platform. The Hetzner fallback is only a drop-in replacement on an Arm instance, or after adding an `amd64` build.
+- **Rollups come after the measurement.** Build a statistics endpoint against the raw tables first and measure it. Add rollups and indexes after that, so that the before/after numbers exist (System Design §7).
+
+## 9. Where to Go for More
+
+| Document | Covers |
+|---|---|
+| [PRD](prd.md) | Goals, requirements FR-1 to FR-14 and NFR-1 to NFR-9, open questions |
+| [System Design](system-design.md) | Components, data flow, technology trade-offs, security, risks |
+| [ERD](erd.md) | Tables, keys, partitions, indexes, data-quality rules |
+| [ADRs](adrs/README.md) | The eight foundation decisions and their alternatives |
+| [Glossary](glossary.md) | The domain terms, and the words to avoid |
+| [Design System](design.md) | Tokens, typography, component states, accessibility |
