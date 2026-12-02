@@ -1,6 +1,6 @@
 # ERD: TripSight
 
-**Version:** 1.0 · **Date:** 2026-12-02 · **Status:** Approved (v1.0, 2026-12-02) · **Implements:** [PRD v1.0](prd.md), [System Design v1.0](system-design.md)
+**Version:** 1.1 · **Date:** 2026-12-02 · **Status:** Approved (v1.1, 2026-12-02) · **Implements:** [PRD v1.0](prd.md), [System Design v1.0](system-design.md)
 
 ## 1. Scope
 
@@ -173,7 +173,7 @@ Seeded by migration. A new rule is a new migration. A rule's ID is never reused.
 | Field | Type | Constraints | Notes |
 |---|---|---|---|
 | rule_id | text | PK | E.g. `DQ-001` |
-| applies_to | dq_target (`archive_stop`, `observation`) | NOT NULL | |
+| applies_to | dq_target (`archive_stop`, `observation`, `both`) | NOT NULL | |
 | description | text | NOT NULL | Human-readable condition |
 
 Initial rules. The thresholds are *(initial)* until PRD OQ-4 is answered:
@@ -459,6 +459,10 @@ erDiagram
 - **OQ-3: re-published archive files.** If Rijden de Treinen re-publishes a month with corrections (a new ETag), `ON CONFLICT DO NOTHING` keeps the old rows. Reloading a month would mean dropping and rebuilding its partition, which is a destructive operation that needs approval. This ERD does not model reloads; decide if it ever happens.
 - **OQ-4: cost of the archive FK.** If the `archive_stop → archive_service` FK makes the backfill miss NFR-3, the fallback is to validate the relationship once per chunk with a query instead of a declared FK. That is a documented revision, not a silent drop.
 - **OQ-5: station list version.** Rijden de Treinen publishes dated station lists, the latest from 2023-09. Stations opened since then trigger DQ-003 until the list is updated. Check during the first load how many rows that affects.
+
+## Change notes
+
+- **v1.1 (2026-12-02):** the `dq_target` enum gains the value `both`. The four initial rules apply to both tables, and a rule has one row (`rule_id` is the primary key), so the two-value enum could not hold them. Approved by the project owner.
 
 ---
 Next: ADR-0001 to ADR-0008.

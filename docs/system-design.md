@@ -1,6 +1,6 @@
 # System Design: TripSight
 
-**Version:** 1.1 · **Date:** 2026-12-02 · **Status:** Approved (v1.1, 2026-12-02) · **Implements:** [PRD v1.1](prd.md)
+**Version:** 1.2 · **Date:** 2026-12-02 · **Status:** Approved (v1.2, 2026-12-02) · **Implements:** [PRD v1.1](prd.md)
 
 ## 1. Overview
 
@@ -178,7 +178,7 @@ The mapping tables are replaced in one transaction. The 1.3 GB `stop_times.txt` 
 | Hosting | Oracle Always Free VM + Docker Compose; Hetzner as the fallback ([ADR-0007](adrs/0007-self-hosted-vm-with-docker-compose.md)) | EUR 0, 200 GB disk (the full dataset fits), 12 GB RAM | Self-managed backups, patches and TLS; a single point of failure; Oracle may reclaim an idle VM | Free PaaS: none runs an always-on worker; free databases are 0.5–1 GB, or expire |
 | Truth model | Archive authoritative, live provisional ([ADR-0008](adrs/0008-archive-is-authoritative-live-is-provisional.md)) | Recent days have figures while the archive month is pending, and the switch to the archive is explicit | Recent figures can change when the archive arrives | Live only: incomplete. Archive only: a month blind |
 | Web | Next.js, MapLibre GL, ECharts, shadcn/ui + Tailwind, on Vercel Hobby | Known stack; MapLibre needs no token; ECharts handles heatmaps and long series | A second host to configure | Serving the web app from the VM: one less host, but more load and more operations on the VM |
-| Tests | Jest + Testcontainers (`postgis/postgis` image) | Database guarantees are proven on the real engine (NFR-4) | Slower tests; Docker needed in CI | Mocks or SQLite: they cannot prove `ON CONFLICT`, partition routing or PostGIS behaviour |
+| Tests | Jest + Testcontainers (`imresamu/postgis` image, PostgreSQL 17, pinned by digest) | Database guarantees are proven on the real engine (NFR-4) | Slower tests; Docker needed in CI | Mocks or SQLite: they cannot prove `ON CONFLICT`, partition routing or PostGIS behaviour |
 | Observability | pino → stdout; prom-client `/metrics`; Grafana Alloy → Grafana Cloud Free | Managed dashboards at no cost, with 10k series and 14 days of retention | Data leaves the VM; only 14 days of history | Self-hosted Prometheus and Grafana: more memory and more operations on the same VM |
 | CI/CD | GitHub Actions; images on GHCR; deploy started by hand over SSH | Simple, visible, free for public repositories | Deploys are not continuous | Push-to-deploy: unnecessary for one developer |
 
@@ -256,6 +256,7 @@ None of these is expected before launch.
 
 ## Change notes
 
+- **v1.2 (2026-12-02):** the PostGIS container image is `imresamu/postgis` instead of `postgis/postgis` (§6, Tests). `postgis/postgis` is published for amd64 only (checked 2026-12-02 on the `17-3.5`, `17-3.6` and `18-3.6` tags), while the development machine and the production VM are arm64. The same image is used for local runs, tests and production. Approved by the project owner.
 - **v1.1 (2026-12-02):** follows PRD v1.1. The `live-map` module gains the running-train list and the route progress of one train (FR-9), and the live map's polling (§5) covers both. No schema change: both read the existing `observation` rows. Approved by the project owner.
 
 ---

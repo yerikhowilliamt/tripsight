@@ -75,7 +75,7 @@ docker-compose.yml   Local stack; production uses the same services (ADR-0007)
 | zod | Validating input at trust boundaries, and the shared contracts |
 | pino, prom-client | Structured logs and Prometheus metrics |
 | Next.js, MapLibre GL, ECharts, shadcn/ui + Tailwind | The dashboard |
-| Jest + Testcontainers (`postgis/postgis`) | Unit and integration tests against a real database |
+| Jest + Testcontainers (`imresamu/postgis`, see System Design §6) | Unit and integration tests against a real database |
 | Docker Compose, Caddy, Grafana Alloy | Local and production runtime, TLS, shipping telemetry |
 | GitHub Actions, GHCR | CI and container images |
 
