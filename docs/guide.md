@@ -29,7 +29,7 @@ TripSight is a public, read-only dashboard for the punctuality of Dutch rail ser
 1. `npm ci` at the repository root, which installs every workspace.
 2. Copy `.env.example` to `.env`. The values in it are fake and made for local development.
 3. `docker compose up -d` starts PostgreSQL + PostGIS (on `127.0.0.1:5434`) and Redis (on `127.0.0.1:6379`). Both bind to the loopback interface only.
-4. `npm run db:migrate` builds `packages/db` and applies the pending migrations. A second run applies nothing.
+4. `npm run db:migrate` rebuilds `packages/db` from a clean `dist/` and applies the pending migrations. A second run applies nothing.
 5. Start `api`, `worker` and `web` in development mode (Planned).
 6. Load one sample month through the admin endpoint or a CLI script (Planned).
 
@@ -147,7 +147,7 @@ An approval covers only the items it names.
 | `npm run typecheck` | `tsc` without emitting, in every workspace, tests included |
 | `npm test` | Unit tests (`*.spec.ts`) |
 | `npm run test:integration` | Integration tests (`*.int-spec.ts`), each file on its own Testcontainers PostGIS container. Docker must be running |
-| `npm run db:migrate` | Builds, then applies pending migrations to `DATABASE_URL` (read from the environment or from `.env`) |
+| `npm run db:migrate` | Rebuilds from a clean `dist/`, then applies pending migrations to `DATABASE_URL` (read from the environment or from `.env`) |
 | `npm run build` | `tsc -b` over the workspaces |
 
 **Testing rules:**

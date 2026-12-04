@@ -25,8 +25,8 @@ export async function startPostgis(): Promise<PostgisContainer> {
       const admin = new Client({ connectionString: container.getConnectionUri() });
       await admin.connect();
       try {
-        // template0, because the image installs postgis into the default database and
-        // template1: only a database made from template0 shows what our migration does.
+        // template0, because the image's init script installs postgis into the container's default
+        // database: only a database made from template0 shows what our migration does.
         await admin.query(`CREATE DATABASE ${name} TEMPLATE template0`);
       } finally {
         await admin.end();

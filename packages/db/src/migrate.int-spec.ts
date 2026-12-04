@@ -62,7 +62,7 @@ describe('migration runner', () => {
     expect(recorded).toBe(1);
   });
 
-  it('fails the run, exits non-zero and records nothing when a migration throws', async () => {
+  it('fails the run, names the failing migration, exits non-zero and records nothing when a migration throws', async () => {
     const url = await postgis.createDatabase({ migrate: false });
     const provider: MigrationProvider = {
       getMigrations: () =>
@@ -78,7 +78,15 @@ describe('migration runner', () => {
         }),
     };
 
-    const exitCode = await main({ DATABASE_URL: url }, provider);
+    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    let exitCode: number;
+    let written: string;
+    try {
+      exitCode = await main({ DATABASE_URL: url }, provider);
+      written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+    } finally {
+      stderr.mockRestore();
+    }
     const state = await withDatabase(url, async (db) => ({
       recorded: await countRows(db, sql<{ n: string }>`SELECT count(*) AS n FROM kysely_migration`),
       marker: await countRows(
@@ -88,6 +96,7 @@ describe('migration runner', () => {
     }));
 
     expect(exitCode).toBe(1);
+    expect(written).toContain('002_throws');
     expect(state.recorded).toBe(0);
     expect(state.marker).toBe(0);
   });

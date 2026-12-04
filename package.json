@@ -13,7 +13,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "jest --config jest.config.cjs",
     "test:integration": "jest --config jest.integration.config.cjs",
-    "db:migrate": "npm run build && node --env-file-if-exists=.env packages/db/dist/migrate.js",
+    "db:migrate": "rm -rf packages/db/dist && npm run build && node --env-file-if-exists=.env packages/db/dist/migrate.js",
     "build": "tsc -b"
   },
   "devDependencies": {

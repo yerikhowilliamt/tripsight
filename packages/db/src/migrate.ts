@@ -25,7 +25,8 @@ export async function migrateToLatest(
 ): Promise<MigrationResult[]> {
   const { error, results } = await new Migrator({ db, provider }).migrateToLatest();
   if (error !== undefined) {
-    throw new Error(errorMessage(error));
+    const failed = results?.find((result) => result.status === 'Error');
+    throw new Error(failed ? `${failed.migrationName}: ${errorMessage(error)}` : errorMessage(error));
   }
   return results ?? [];
 }
