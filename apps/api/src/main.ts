@@ -31,7 +31,7 @@ async function start(): Promise<void> {
 }
 
 start().catch((error: unknown) => {
-  // pino's default destination writes synchronously, so this line is out before the exit.
+  // pino's default stream writes asynchronously, but pino flushes it when the process exits, so this line is out.
   pino().fatal({ err: error }, 'api failed to start');
   process.exit(1);
 });

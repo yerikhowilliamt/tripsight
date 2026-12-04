@@ -182,7 +182,8 @@ describe('api process', () => {
   });
 
   it('exits 0 on a SIGTERM sent in the same tick as the start line', async () => {
-    // The preload sends the signal while the line is written, so no handler installed after it can catch it.
+    // The preload sends the signal inside the logger call that writes the line, so a handler installed after
+    // that call cannot catch it.
     const { app } = await startApi({}, ['--require', path.join(__dirname, 'sigterm-on-started.cjs')]);
 
     expect(await app.exitWithin(10_000)).toEqual({ code: 0, signal: null });

@@ -1,14 +1,10 @@
-// Loaded with --require by the SIGTERM test. It sends SIGTERM to the process in the same tick in which the
-// start line is handed to the file system: the earliest moment a supervisor that waits for that line can send
-// it. pino's stdout stream calls fs.write (or fs.writeSync) before the next statement of main.ts runs.
-const fs = require('node:fs');
-
-const MARK = '"msg":"worker started"';
-for (const name of ['write', 'writeSync']) {
-  const original = fs[name];
-  fs[name] = function (fd, buffer, ...rest) {
-    const result = original.call(this, fd, buffer, ...rest);
-    if (fd === 1 && String(buffer).includes(MARK)) process.kill(process.pid, 'SIGTERM');
-    return result;
-  };
-}
+// Loaded with --require by the SIGTERM test. It sends SIGTERM to the process from inside the logger call that
+// writes the start line: the earliest moment a supervisor that waits for that line can send it, whatever pino
+// still holds in its buffer. Replacing process.stdout.write makes pino log to process.stdout directly instead
+// of through its own buffered stream, so the write below runs inside logger.log.
+const write = process.stdout.write;
+process.stdout.write = function (chunk, ...rest) {
+  const result = write.call(this, chunk, ...rest);
+  if (String(chunk).includes('"msg":"worker started"')) process.kill(process.pid, 'SIGTERM');
+  return result;
+};
