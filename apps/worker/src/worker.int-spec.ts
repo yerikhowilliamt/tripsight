@@ -125,7 +125,7 @@ describe('worker process', () => {
         .start(),
     ]);
     redisUrl = `redis://${redis.getHost()}:${String(redis.getMappedPort(6379))}`;
-  });
+  }, 180_000);
 
   afterEach(() => {
     for (const app of started.splice(0)) app.signal('SIGKILL');
