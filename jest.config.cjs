@@ -12,4 +12,6 @@ module.exports = {
     ],
   },
   transformIgnorePatterns: ['/node_modules/(?!kysely/)'],
+  // The package's `main` is its build output, which does not exist before `npm run build`.
+  moduleNameMapper: { '^@tripsight/db$': '<rootDir>/packages/db/src/index.ts' },
 };

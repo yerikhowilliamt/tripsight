@@ -1,0 +1,36 @@
+import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import { Logger } from 'nestjs-pino';
+import { pino } from 'pino';
+import { AppModule } from './app.module';
+import { loadApiConfig } from './config';
+import { startMetricsServer } from './metrics-server';
+
+async function start(): Promise<void> {
+  const config = loadApiConfig(process.env);
+  // logger: false until pino takes over: Nest's own logger writes plain text, also when the start fails.
+  // abortOnError: false, so that a failed start reaches the handler below instead of process.abort().
+  // Nest declares its options as a class but reads them as a plain object.
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
+  const app = await NestFactory.create(AppModule.register(config), { logger: false, abortOnError: false });
+  const logger = app.get(Logger);
+  app.useLogger(logger);
+  await app.listen(config.port);
+  const metrics = await startMetricsServer(config.metricsPort);
+  logger.log('api started');
+
+  // Not enableShutdownHooks(): it ends the process with the signal or process.exit(). Here the process ends
+  // on its own once the pool and both listeners are closed, so an exit code of 0 shows they were.
+  process.once('SIGTERM', () => {
+    Promise.all([app.close(), new Promise((resolve) => metrics.close(resolve))]).catch((error: unknown) => {
+      logger.error(error, 'api shutdown failed');
+      process.exitCode = 1;
+    });
+  });
+}
+
+start().catch((error: unknown) => {
+  // pino's default destination writes synchronously, so this line is out before the exit.
+  pino().fatal({ err: error }, 'api failed to start');
+  process.exit(1);
+});

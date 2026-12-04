@@ -9,10 +9,11 @@
     "packages/*"
   ],
   "scripts": {
+    "dev": "tsc -b && (tsc -b --watch --preserveWatchOutput & node --watch --env-file-if-exists=.env apps/api/dist/main.js & METRICS_PORT=9465 node --watch --env-file-if-exists=.env apps/worker/dist/main.js & wait)",
     "lint": "eslint .",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "jest --config jest.config.cjs",
-    "test:integration": "jest --config jest.integration.config.cjs",
+    "test:integration": "tsc -b && jest --config jest.integration.config.cjs",
     "db:migrate": "rm -rf packages/db/dist && npm run build && node --env-file-if-exists=.env packages/db/dist/migrate.js",
     "build": "tsc -b"
   },
