@@ -16,6 +16,7 @@ Add every new ADR as the last row.
 | [0006](0006-bullmq-for-job-queues.md) | BullMQ on Redis for job queues | Accepted — 2026-12-02 |
 | [0007](0007-self-hosted-vm-with-docker-compose.md) | A self-hosted VM with Docker Compose instead of managed PaaS | Accepted — 2026-12-02 |
 | [0008](0008-archive-is-authoritative-live-is-provisional.md) | The archive is authoritative; live data is provisional | Accepted — 2026-12-02 |
+| [0009](0009-contabo-vps-first-oracle-later.md) | A Contabo VPS first, Oracle Always Free later | Proposed — 2026-12-04 |
 
 ## Conventions
 

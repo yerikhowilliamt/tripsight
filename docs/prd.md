@@ -1,6 +1,6 @@
 # PRD: TripSight
 
-**Version:** 1.1 · **Date:** 2026-12-02 · **Status:** Approved (v1.1, 2026-12-02)
+**Version:** 1.2 · **Date:** 2026-12-04 · **Status:** Approved (v1.2, 2026-12-04)
 
 ## 1. Overview
 
@@ -142,7 +142,7 @@ Targets marked *(initial)* are first estimates. They are validated, and revised 
   - The admin token is a secret that never appears in the repository or in logs.
   - Every query takes its inputs as bound parameters.
   - Rate limits and CORS settings are stated in the System Design.
-- **NFR-7 Cost.** The running system costs EUR 0 per month, and at most about EUR 5 per month on the fallback host.
+- **NFR-7 Cost.** The running system costs at most about EUR 10 per month, and EUR 0 if the stack moves to Oracle Always Free.
 - **NFR-8 Reproducibility.** One command brings the full stack up locally, and a reviewer can load a sample month by following `guide.md`.
 - **NFR-9 Source etiquette.**
   - The live poller never polls more often than about every 30 seconds.
@@ -164,20 +164,20 @@ Targets marked *(initial)* are first estimates. They are validated, and revised 
 - **A-1.** Archive and live data share the key (operating day, train number, station code) through GTFS `trip_short_name` and `zone_id`. Verified on sample rows only (2026-12-02).
 - **A-2.** The archive keeps being published monthly, about one month late, as it was through October 2026.
 - **A-3.** The OVapi feed stays available on a best-effort basis. It has no SLA, so gaps are expected; reconciliation exists to measure them.
-- **A-4.** The Oracle Always Free VM (2 OCPU, 12 GB RAM, 200 GB disk) is enough for the full dataset. The fallback is a small Hetzner VPS running the same Docker Compose stack.
+- **A-4.** The first host, a Contabo Cloud VPS 20 (about 6 vCPU, 12 GB RAM, 100 GB disk; checked at purchase), is enough for the live capture. Whether it holds the full dataset is decided before the archive backfill. The later target is the Oracle Always Free VM (2 OCPU, 12 GB RAM, 200 GB disk), running the same Docker Compose stack (ADR-0009).
 
 **Open questions**
 
-- **OQ-1.** What share of live trips and stops map to a train number and station code? Measured in the first spike, before FR-2 and FR-3 are built.
+- **OQ-1.** What share of live trips and stops map to a train number and station code? **Answered 2026-12-04** by the [mapping spike](spikes/oq1-mapping-coverage.md): about 98.70% of stop updates map to the full key (bounds 84.10% to 98.70%), and the project owner decided to go ahead.
 - **OQ-2.** Does the 5-minute threshold match the official NS punctuality KPI? Verify and cite the source on the dashboard. If it differs, keep 5 minutes and explain why on the page.
 - **OQ-3.** What match rate counts as good for reconciliation? Decided after the first reconciled month.
 - **OQ-4.** How often does the 1440-minute artefact occur, and which other data-quality rules does the archive need? Measured during the first archive load.
-- **OQ-5.** Does a light polling workload keep the Oracle VM above Oracle's idle-reclaim thresholds? Watched after deployment. A reclaim triggers the Hetzner fallback.
+- **OQ-5.** Does the move to Oracle Always Free succeed (the sign-up and Ampere capacity)? Until it does, production stays on the Contabo VPS. After the move: does a light polling workload keep the Oracle VM above Oracle's idle-reclaim thresholds? A reclaim means moving back to a paid VPS.
 
 ## 9. Risks & Trade-offs
 
 - **Unmanaged feed.** The live feed has no SLA. A long outage leaves holes in the Observations. This is accepted: the archive stays authoritative, and the reconciliation page shows the holes instead of hiding them.
-- **Self-hosted operations.** Running PostgreSQL, Redis and the apps on one VM costs nothing but makes the author responsible for backups, patches and TLS. The VM is also a single point of failure. This is acceptable for a portfolio project, and it is evidence of operations skills. ADR-0007 records the decision.
+- **Self-hosted operations.** Running PostgreSQL, Redis and the apps on one VM costs little (NFR-7) but makes the author responsible for backups, patches and TLS. The VM is also a single point of failure. This is acceptable for a portfolio project, and it is evidence of operations skills. ADR-0007 and ADR-0009 record the decision.
 - **Volume against timeline.** Backfilling about 180 million rows and tuning queries can take longer than planned. The scope cut order is: FR-10 first, then the live map's train list and route progress panel (FR-9 falls back to station delays only), then shortening the backfill to 2023 onward. The pipelines and reconciliation are never cut.
 - **Deviation from the roadmap.** The roadmap names NYC Yellow Taxi data. Dutch rail was chosen because it offers a live feed and fits the UK and NL job markets. PostGIS gets a smaller role (station geometry and regional aggregation) than the roadmap implied. ADR-0001 records the decision.
 - **Data licence.** CC BY 4.0 requires attribution on every page (FR-13). OVapi requires that TripSight never presents itself as a transit agency.
@@ -185,6 +185,7 @@ Targets marked *(initial)* are first estimates. They are validated, and revised 
 
 ## Change notes
 
+- **v1.2 (2026-12-04):** production starts on a Contabo VPS paid with PayPal, because Oracle's sign-up refuses virtual cards, and moves to Oracle Always Free if that sign-up succeeds (ADR-0009). NFR-7 allows at most about EUR 10 a month until then; A-4, OQ-5 and the self-hosting risk in §9 follow. OQ-1 is answered by the mapping spike. Approved by the project owner.
 - **v1.1 (2026-12-02):** FR-9 now includes a network-wide list of running trains and a route progress panel for a selected train. Estimated train positions stay out of scope. The scope cut order in §9 names both as the second cut. Approved by the project owner.
 
 ---
