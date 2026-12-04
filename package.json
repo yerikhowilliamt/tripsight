@@ -1,0 +1,8 @@
+{
+  "name": "tripsight",
+  "private": true,
+  "devDependencies": {
+    "csv-parse": "^7.0.3",
+    "gtfs-realtime-bindings": "^3.0.0"
+  }
+}

@@ -1,0 +1,117 @@
+# OQ-1: live-to-archive mapping coverage
+
+**Status:** measured, 2026-12-03 to 2026-12-04. The result is input to a decision by the project owner; this document does not make it.
+**Question:** PRD OQ-1, "What share of live trips and stops map to a train number and station code?" The System Design lists the same risk under its open risks: if many live trips do not map, reconciliation loses meaning.
+**Code:** `spikes/oq1-mapping/` (throwaway scripts, outside the npm workspaces and outside `lint`, `typecheck`, `test` and `build`).
+
+## Result
+
+The owner's starting point is **95% of stop updates mapped**. Measured against the full key (operating day, train number and station code), **99.25%** of stop updates map. The share that only needs a station code is **99.70%**.
+
+| Measure | Mapped | Total | Share |
+|---|---:|---:|---:|
+| Stop updates with the full key (operating day + train number + station code) | 153,286 | 154,442 | 99.25% |
+| Stop updates with a station code (stop-only share) | 153,975 | 154,442 | 99.70% |
+| Stop updates whose trip has a train number | 153,753 | 154,442 | 99.55% |
+| Trips with a train number | 10,997 | 11,094 | 99.13% |
+
+- 169 of the 11,094 trips are marked `CANCELED`. They are counted like any other trip.
+- Both joins were measured. Only `trip_id` matches. The `realtime_trip_id` column matched **0 of 11,094** feed trips, so the union of the two joins equals the `trip_id` join.
+- The share is not the same for every day: see [By operating day](#by-operating-day).
+
+## Sample
+
+- **Window:** planned 24 h, 2026-12-03 00:43:42 UTC to 2026-12-04 00:43:42 UTC. One snapshot at least every 600 s (feed courtesy limit is 30 s).
+- **Snapshots:** 103 feed responses saved (first 2026-12-03 00:43:43 UTC, last 2026-12-04 00:08:05 UTC). A full window at 600 s would hold about 144.
+- **Answers:** 103 answers with status 200 and **0 answers with status 304**: the feed changed between every two polls. One request failed (`UND_ERR_CONNECT_TIMEOUT`, 2026-12-03 12:38 UTC).
+- **Gaps** (times in Europe/Amsterdam, UTC+1; the capture ran on a laptop in UTC+7):
+
+  | From | To | Length | Cause |
+  |---|---|---:|---|
+  | 07:33 | 11:28 | 235 min | the capture was not running; the laptop was asleep or the host stopped the process, the log does not say which |
+  | 13:28 | 13:48 | 20 min | one failed request (connect timeout) |
+  | 14:18 | 16:58 | 159 min | the host stopped the capture process for low memory; it was started again |
+  | 01:08 (04 Dec) | 01:43 (04 Dec) | 35 min | no poll after 01:08: the laptop went to sleep before the window ended; the process was stopped by hand afterwards |
+
+  The first gap covers the Dutch morning peak and the third covers part of the afternoon of 2026-12-03. The result is therefore not a full-day sample, and this study does not show whether coverage differs by hour.
+- **Trips and stop updates:** counted once over the whole window (see Method): 11,094 trips and 154,442 stop updates.
+
+## Method
+
+- **Operating day** is the feed's `start_date`. It is never derived from a timestamp.
+- **Unit:** unique over the window. A trip is `(start_date, trip_id)`. A stop update is `(start_date, trip_id, stop_id)`. A trip that appears in 100 snapshots counts once.
+- **Static reference:** the GTFS file `gtfs-nl.zip` (Last-Modified 2026-12-02 17:20 GMT), downloaded once. `trips.txt` supplies `trip_short_name`, and `stops.txt` supplies `zone_id` of the form `IFF:<code>`.
+- **A trip is mapped** when its feed `trip_id` joins `trips.txt` (by `trip_id`, by `realtime_trip_id`, or by either) and `trip_short_name` holds digits only.
+- **A stop update has a station code** when its `stop_id` joins `stops.txt` and the row has a `zone_id` starting with `IFF:`.
+- **Full key** = a mapped trip and a station code on the same stop update.
+- **Station codes** are compared with the archive's station list (`stations-2023-09.csv`, column `code`) exactly, with a case-insensitive count beside it.
+- **Train numbers** are compared with the archive's services file (`services-2026-10.csv.gz`, column `Service:Train number`).
+- **Scope of "mapped":** this measures whether the archive key can be built from a live update. It does not check that an archive service row exists for the operating day: the archive month for these days is not published yet, so no live trip was matched to an archive row.
+
+## By operating day
+
+The static file is from 2026-12-02, so trips created after it appear as unmapped on later days.
+
+| Operating day | Trips | Mapped | Share |
+|---|---:|---:|---:|
+| 2026-12-02 | 185 | 185 | 100.00% |
+| 2026-12-03 | 6,316 | 6,227 | 98.59% |
+| 2026-12-04 | 4,592 | 4,585 | 99.85% |
+| 2026-12-06 | 1 | 0 | 0.00% |
+
+## Why the rest does not map
+
+**Trips (97 unmapped, all `no_trip_row`).** No row in `trips.txt` carries these IDs under either join. 89 are on 2026-12-03, 7 on 2026-12-04 and 1 on 2026-12-06. The most frequent, by stop updates:
+
+| Trip ID | Stop updates |
+|---|---:|
+| `2026-12-03:IFF:SPR:306945` | 21 |
+| `2026-12-03:IFF:SPR:306947` | 21 |
+| `2026-12-03:IFF:SPR:306967` | 21 |
+| `2026-12-03:IFF:IC:343014` | 19 |
+| `2026-12-03:IFF:IC:303014` | 15 |
+| `2026-12-03:IFF:SPR:306937` | 15 |
+| `2026-12-03:IFF:SPR:306939` | 15 |
+| `2026-12-03:IFF:SPR:306941` | 15 |
+| `2026-12-03:IFF:IC:303658` | 14 |
+| `2026-12-03:IFF:SPR:304333` | 14 |
+
+These IDs use a different form from the mapped ones. A static file published after these trips were created could explain them; this was not tested, because the static file is downloaded once.
+
+**Stop updates without a station code (467).**
+
+| Reason | Stop updates |
+|---|---:|
+| No `stop_id` in the update | 223 |
+| `stop_id` has no row in `stops.txt` | 244 |
+
+The `stop_id` values with no row, by stop updates: `8000001` (71), `8841004` (42), `8843901` (42), `8846201` (42), `13150003` (26), `londs` (18), `4262827` (3).
+
+## Findings
+
+1. **Station-code case differs between the two sources.** The live codes (`IFF:ht`) are lower case and the archive's (`HT`) are upper case. Compared exactly, **0 of 528** live station codes are found in the archive's station list. Ignoring case, 516 of 528 are found. 12 codes have no match even then; they were not listed in this run.
+2. **`realtime_trip_id` is not usable as the join.** It matched none of the 11,094 feed trips. Only `trip_id` joins.
+3. **Key collisions exist on the live side.** 687 of 151,253 distinct keys (0.45%) are claimed by two different trips on the same operating day, train number and station code. All 687 hold exactly two trips (1,374 trips). This is a live-side figure; the archive side of the ERD's duplicate-train-number question needs the archive load.
+4. **One station code can come from many `stop_id` values.** 698 of 809 `IFF:` zones in `stops.txt` have more than one `stop_id`. The 154,442 stop updates have 153,286 full keys but only 151,253 distinct keys; the 2,033 difference is collisions plus repeated stations within a trip, and was not split further.
+5. **Train-number overlap is indicative only.** 7,545 of 7,703 train numbers of mapped trips (97.95%) occur in the October 2026 services file. The file is from another month, so an absent number does not prove a mismatch.
+
+## Limits
+
+- 103 of about 144 possible snapshots, with gaps over the morning peak and part of the afternoon of the first day (see [Sample](#sample)).
+- One day, a Thursday and Friday in December; no weekend, no holiday, no disruption day was chosen.
+- Single static file, downloaded once (see [By operating day](#by-operating-day)).
+- Stop updates are counted once each, so busy trips weigh by their number of stops, not by how often they changed.
+- The run does not test the join to archive rows, only to the archive's station list and train numbers.
+- `unzip` was used to read the static file (marked `shortcut:` in the analysis script).
+
+## Reproduce
+
+```
+npm install
+export TRIPSIGHT_USER_AGENT='<name and contact URL of the project>'
+node spikes/oq1-mapping/capture.mjs                 # 24 h, restartable
+node spikes/oq1-mapping/analyze.mjs > .cache/result.json
+node --test "spikes/oq1-mapping/*.test.mjs"         # no network
+```
+
+The raw snapshots and downloads stay in `.cache/` (ignored by git); only this summary is committed.
