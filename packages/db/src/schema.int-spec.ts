@@ -315,6 +315,28 @@ describe('database schema', () => {
     }
   });
 
+  it('reports an idle connection the server closes, and keeps working', async () => {
+    const url = await postgis.createDatabase({ migrate: false });
+    let reported: (error: Error) => void = () => undefined;
+    const closed = new Promise<Error>((resolve) => (reported = resolve));
+    const db = createDatabase(url, (error) => {
+      reported(error);
+    });
+    const admin = createDatabase(url);
+    try {
+      await sql`SELECT 1`.execute(db);
+      // The pool now holds one idle client; ending its backend is what a server restart does to it.
+      await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+        WHERE datname = current_database() AND pid <> pg_backend_pid()`.execute(admin);
+
+      expect((await closed).message).toMatch(/terminat/);
+      const { rows } = await sql<{ one: number }>`SELECT 1 AS one`.execute(db);
+      expect(rows).toEqual([{ one: 1 }]);
+    } finally {
+      await Promise.all([db.destroy(), admin.destroy()]);
+    }
+  });
+
   it('stores and reads back a full row of every table through the Database types', async () => {
     const db = createDatabase(await postgis.createDatabase());
     try {

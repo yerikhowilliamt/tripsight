@@ -21,8 +21,11 @@ const typeParsers: CustomTypesConfig = {
   getTypeParser: (oid, format): Parser => overrides.get(oid) ?? (types.getTypeParser(oid, format) as Parser),
 };
 
-export function createDatabase(databaseUrl: string): Kysely<Database> {
-  return new Kysely<Database>({
-    dialect: new PostgresDialect({ pool: new Pool({ connectionString: databaseUrl, types: typeParsers }) }),
-  });
+/** `onIdleError` hears about an idle connection the server closed; the pool reconnects on the next query. */
+export function createDatabase(databaseUrl: string, onIdleError?: (error: Error) => void): Kysely<Database> {
+  const pool = new Pool({ connectionString: databaseUrl, types: typeParsers });
+  // pg emits 'error' when the server ends an idle client (a restart, pg_terminate_backend). With no listener
+  // that event would crash the process, although the pool has already dropped the client.
+  pool.on('error', (error) => onIdleError?.(error));
+  return new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
 }
