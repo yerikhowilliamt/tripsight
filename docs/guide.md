@@ -62,6 +62,7 @@ packages/
   db/            Kysely database types, SQL migrations, shared SQL
 docs/            The documents listed in §1
 docker-compose.yml   Local stack; production uses the same services (ADR-0007)
+Dockerfile           The api and worker images (targets `api` and `worker`)
 ```
 
 ## 4. Tech Stack
@@ -153,6 +154,13 @@ An approval covers only the items it names.
 | `npm run db:migrate` | Rebuilds from a clean `dist/`, then applies pending migrations to `DATABASE_URL` (read from the environment or from `.env`) |
 | `npm run build` | `tsc -b` over the workspaces |
 
+**Container images.** One `Dockerfile` builds both apps; the target picks the app.
+- `docker build --target api -t tripsight-api .` and `docker build --target worker -t tripsight-worker .` build them locally. Add `--platform linux/amd64` to get the platform production runs; without it, an Apple Silicon machine builds arm64.
+- An image holds the compiled `dist/` and the production dependencies only, and runs as the `node` user. `.dockerignore` is an allowlist: a file the build needs must be added to it.
+- The worker image also runs the migrations: `docker run --rm -e DATABASE_URL=... <worker image> node packages/db/dist/migrate.js`.
+- CI's `images` job builds both for `linux/amd64` and pushes them as `ghcr.io/<owner>/tripsight-api:<commit SHA>` and `ghcr.io/<owner>/tripsight-worker:<commit SHA>`, the full 40-character SHA. It runs after `check` on every push to `dev` and `main`, and when started by hand (`workflow_dispatch`); never for a pull request.
+- The packages are private. Pulling one needs `docker login ghcr.io` with a classic personal access token limited to `read:packages`. The token is typed at the prompt and never written to a file of the repository.
+
 **Testing rules:**
 - Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.
 - Concurrency claims, such as "polls never overlap" or "a resumed run never double-loads", need tests that force the interleaving with explicit barriers, never sleeps or races left to chance.
@@ -174,7 +182,7 @@ An approval covers only the items it names.
 - **`ON CONFLICT DO NOTHING` hides re-published data.** A corrected archive file does not update rows that already exist (ERD OQ-3). Reloading a month is a destructive operation that needs approval.
 - **Be polite to OVapi.** Never poll faster than every 30 s. Always send `If-None-Match` and the configured User-Agent. The feed's terms allow it to block clients that misbehave.
 - **The static GTFS is about 280 MB zipped and about 1.3 GB unzipped for `stop_times.txt` alone.** TripSight never reads `stop_times.txt`. Stream the zip and read only `agency`, `routes`, `trips` and `stops`.
-- **Production runs on Arm.** The Oracle Ampere VM is `linux/arm64`, so images must be built for that platform. The Hetzner fallback is only a drop-in replacement on an Arm instance, or after adding an `amd64` build.
+- **Production runs on amd64 first.** The Contabo VPS is `linux/amd64`, and CI builds images for that platform only. An `arm64` build is added before the move to Oracle (ADR-0009). An image built locally on Apple Silicon is arm64, so test what production runs with `--platform linux/amd64`.
 - **Rollups come after the measurement.** Build a statistics endpoint against the raw tables first and measure it. Add rollups and indexes after that, so that the before/after numbers exist (System Design §7).
 
 ## 9. Where to Go for More
