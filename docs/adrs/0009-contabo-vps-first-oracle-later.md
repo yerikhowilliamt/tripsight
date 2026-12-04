@@ -1,7 +1,7 @@
 # ADR-0009: A Contabo VPS first, Oracle Always Free later
 
 ## Status
-Proposed — 2026-12-04
+Accepted — 2026-12-04
 
 ## Context
 ADR-0007 put production on an Oracle Always Free Ampere VM, with a small Hetzner VPS as the fallback. Two facts changed on 2026-12-04:
