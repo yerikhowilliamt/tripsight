@@ -1,6 +1,6 @@
 # PRD: TripSight
 
-**Version:** 1.2 · **Date:** 2026-12-04 · **Status:** Approved (v1.2, 2026-12-04)
+**Version:** 1.3 · **Date:** 2026-12-04 · **Status:** Approved (v1.3, 2026-12-04)
 
 ## 1. Overview
 
@@ -142,7 +142,7 @@ Targets marked *(initial)* are first estimates. They are validated, and revised 
   - The admin token is a secret that never appears in the repository or in logs.
   - Every query takes its inputs as bound parameters.
   - Rate limits and CORS settings are stated in the System Design.
-- **NFR-7 Cost.** The running system costs at most about EUR 10 per month, and EUR 0 if the stack moves to Oracle Always Free.
+- **NFR-7 Cost.** The running system costs at most about EUR 10 per month plus the domain's yearly fee, and only the domain's fee if the stack moves to Oracle Always Free.
 - **NFR-8 Reproducibility.** One command brings the full stack up locally, and a reviewer can load a sample month by following `guide.md`.
 - **NFR-9 Source etiquette.**
   - The live poller never polls more often than about every 30 seconds.
@@ -154,7 +154,7 @@ Targets marked *(initial)* are first estimates. They are validated, and revised 
 - The full archive since January 2019 loaded in production.
 - At least one complete month reconciled, with its match rate published. The target match rate is decided after the first reconciled month. Until then it is an open question (OQ-3).
 - At least three query optimisations documented in the README, each with before/after timings and `EXPLAIN ANALYZE` evidence.
-- ADR-0001 to ADR-0008 accepted or superseded. None left Proposed at launch.
+- Every ADR accepted, superseded or rejected. None left Proposed at launch.
 - A qualitative signal, taken from the roadmap: the author can explain TripSight and defend its main trade-offs in English, in two minutes, without notes.
 
 ## 8. Assumptions & Open Questions
@@ -185,6 +185,7 @@ Targets marked *(initial)* are first estimates. They are validated, and revised 
 
 ## Change notes
 
+- **v1.3 (2026-12-04):** NFR-7 counts the domain's yearly fee. The success metric on ADRs covers every ADR instead of ADR-0001 to ADR-0008. Approved by the project owner.
 - **v1.2 (2026-12-04):** production starts on a Contabo VPS paid with PayPal, because Oracle's sign-up refuses virtual cards, and moves to Oracle Always Free if that sign-up succeeds (ADR-0009). NFR-7 allows at most about EUR 10 a month until then; A-4, OQ-5 and the self-hosting risk in §9 follow. OQ-1 is answered by the mapping spike. Approved by the project owner.
 - **v1.1 (2026-12-02):** FR-9 now includes a network-wide list of running trains and a route progress panel for a selected train. Estimated train positions stay out of scope. The scope cut order in §9 names both as the second cut. Approved by the project owner.
 

@@ -1,6 +1,6 @@
 # System Design: TripSight
 
-**Version:** 1.3 · **Date:** 2026-12-04 · **Status:** Approved (v1.3, 2026-12-04) · **Implements:** [PRD v1.2](prd.md)
+**Version:** 1.4 · **Date:** 2026-12-04 · **Status:** Approved (v1.4, 2026-12-04) · **Implements:** [PRD v1.3](prd.md)
 
 ## 1. Overview
 
@@ -23,7 +23,7 @@ TripSight loads the Dutch rail archive, captures the live GTFS-Realtime feed, re
 | Live feed | A snapshot of about 1.8 MB, with about 3.3k trips and about 50k stop updates, refreshed about every 30 s; no SLA | Measured 2026-12-02 |
 | Query latency | p95 < 500 ms per dashboard endpoint *(initial)* | NFR-1 |
 | Live freshness | Observation stored < 2 min after the snapshot *(initial)* | NFR-2 |
-| Cost | At most about EUR 10 per month; EUR 0 after a move to Oracle Always Free | NFR-7 |
+| Cost | At most about EUR 10 per month plus the domain's yearly fee; only the domain's fee after a move to Oracle Always Free | NFR-7 |
 | Timeline | Live by 2027-02-28, one developer, about 3–4 h per weekday | PRD G6 |
 | Team skills | TypeScript, NestJS, PostgreSQL | Author's background |
 
@@ -206,14 +206,15 @@ The mapping tables are replaced in one transaction. The 1.3 GB `stop_times.txt` 
 **When this design stops fitting:**
 1. **Many concurrent visitors.** Add a CDN cache in front of the API; responses can already be cached by HTTP headers.
 2. **Data growing faster than about 2M rows a month** (for example, adding buses). Revisit partition size and the rollup grain.
-3. **The host too small, or reclaimed after the move to Oracle.** Move the same Compose stack to a larger plan or another host, by backup and restore.
+3. **The host too small, or reclaimed after the move to Oracle.** Move the same Compose stack to a larger plan or another host, with a full dump and a copy of the file cache (§8).
 
 None of these is expected before launch.
 
 **Cost.**
 - The first host, a Contabo Cloud VPS 20 paid with PayPal, costs at most about EUR 10 a month. The price is not verified; it is checked at purchase.
 - Vercel Hobby, Grafana Cloud Free and the Backblaze B2 free tier (§8) cost EUR 0.
-- A move to Oracle Always Free brings the total to EUR 0 (PRD OQ-5).
+- The domain is a yearly fee; its price is not verified, and it is checked at purchase.
+- A move to Oracle Always Free leaves only the domain's fee (PRD OQ-5).
 
 ## 8. Security Considerations
 
@@ -236,7 +237,9 @@ None of these is expected before launch.
   - The host pulls the private images from GHCR with a classic personal access token limited to `read:packages`, kept only on the host.
 - **Backups.**
   - Archive data can be rebuilt from the cached source files.
-  - **Observations, ingestion runs and reconciliation results cannot be rebuilt.** A nightly `pg_dump` holds the whole schema and the data of every table except those rebuilt from source files: `archive_*`, `disruption*`, `gtfs_*`, `station`, `operator` and `stats_*`. A table added later is backed up unless it is added to that list.
+  - **Observations, ingestion runs and reconciliation results cannot be rebuilt.** A nightly `pg_dump` holds the whole schema and the data of every table except the large ones that can be rebuilt: `archive_*` and `stats_*`. The data of `station`, `operator`, `gtfs_*` and `disruption*` stays in the dump: a restored `succeeded` run blocks a reload of its file (§5.1), and the operator mapping is seeded by hand. A table added later is backed up unless it is added to that list.
+  - After a restore from this dump, the archive runs are still `succeeded` while `archive_*` is empty. Reloading the archive first removes those runs. That step deletes data, needs the project owner's approval each time, and is scripted with the archive loader. `stats_*` is rebuilt by the rollup job after the reload.
+  - A move to another host does not use this dump: it uses a full `pg_dump` of every table, copied directly between the hosts, together with the file cache, so no source file is downloaded again.
   - The dump is uploaded with `rclone` to a Backblaze B2 bucket on the free tier (10 GB; the terms are not verified). The bucket's key is limited to that bucket and kept only on the host.
 - **Third-party terms.**
   - Requests to OVapi send a `User-Agent` that names TripSight and a contact URL, and never a personal email address.
@@ -245,8 +248,8 @@ None of these is expected before launch.
 
 ## 9. Open Questions / Risks
 
-- **Live-to-archive mapping coverage** (PRD OQ-1). If many live trips do not map, reconciliation loses meaning. The first spike measures coverage before FR-2 is built.
-- **The move to Oracle Always Free** (PRD OQ-5). Production starts on a Contabo VPS and moves to Oracle if that sign-up succeeds, by backup and restore at a quiet hour for the trains. Mitigation: the Compose stack holds nothing specific to either provider, and arm64 images are added before the move. After the move, Oracle can reclaim an idle VM; a reclaim means moving back to a paid VPS the same way.
+- **Live-to-archive mapping coverage** (PRD OQ-1). Answered by the [mapping spike](spikes/oq1-mapping-coverage.md): about 98.70% of stop updates map to the full key. The unmapped share stays a metric, and the IDs go to `live_unmapped`.
+- **The move to Oracle Always Free** (PRD OQ-5). Production starts on a Contabo VPS and moves to Oracle if that sign-up succeeds, by a full dump and a copy of the file cache (§8), at a quiet hour for the trains. Mitigation: the Compose stack holds nothing specific to either provider, and arm64 images are added before the move. After the move, Oracle can reclaim an idle VM; a reclaim means moving back to a paid VPS the same way.
 - **Backup target.** Decided: Backblaze B2 (§8). Its free-tier terms (10 GB, no payment card) are checked when the account is created, before production data exists.
 - **Backfill duration.** Not measured yet. If it is far over NFR-3, consider loading through `COPY` directly into partitions with indexes built after the load (a measured change).
 - **Rollup grain.** The proposal is (operating day, station, operator) for the overview and operator pages, and (month, station, day of week, hour) for heatmaps. The ERD fixes it; the performance milestone validates it.
@@ -259,6 +262,7 @@ None of these is expected before launch.
 
 ## Change notes
 
+- **v1.4 (2026-12-04):** §8 Backups: the nightly dump keeps the data of `station`, `operator`, `gtfs_*` and `disruption*` and leaves out only `archive_*` and `stats_*`, because a restored `succeeded` run blocks the reload of its file and the operator mapping is seeded by hand. Reloading the archive after a restore needs a destructive step. A move between hosts uses a full dump and a copy of the file cache, not the nightly dump (§7, §8, §9). §2 and §7 count the domain's yearly fee. §9 records PRD OQ-1 as answered. Approved by the project owner.
 - **v1.3 (2026-12-04):** follows PRD v1.2 and ADR-0009. Production starts on a Contabo Cloud VPS 20 paid with PayPal and moves to Oracle Always Free if that sign-up succeeds (§2 Cost, §3 diagram, §6 Hosting, §7, §9). Images are built for `linux/amd64` only until that move, and §6 CI/CD states GitHub's limits for a private repository. §8 names the host's and the provider's firewall instead of the OCI security list, states what the nightly dump holds, and sets Backblaze B2 as the backup target. The v1.2 note says the production VM is arm64; that no longer holds, because the first host is amd64. The PostGIS image choice stands: the pinned image is published for both. Approved by the project owner.
 - **v1.2 (2026-12-02):** the PostGIS container image is `imresamu/postgis` instead of `postgis/postgis` (§6, Tests). `postgis/postgis` is published for amd64 only (checked 2026-12-02 on the `17-3.5`, `17-3.6` and `18-3.6` tags), while the development machine and the production VM are arm64. The same image is used for local runs, tests and production. Approved by the project owner.
 - **v1.1 (2026-12-02):** follows PRD v1.1. The `live-map` module gains the running-train list and the route progress of one train (FR-9), and the live map's polling (§5) covers both. No schema change: both read the existing `observation` rows. Approved by the project owner.
