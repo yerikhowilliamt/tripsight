@@ -19,7 +19,7 @@ Images are built for `linux/amd64` only. If an Oracle Always Free sign-up succee
 
 ## Alternatives Considered
 - **Wait for Oracle Always Free:** EUR 0, but the sign-up cannot succeed before the physical card arrives, at an unknown date. A date after 2026-12-31 would miss January 2027, the only month that can be reconciled before the deadline.
-- **Hetzner (ADR-0007's fallback):** in the EU and simple to run, but its sign-up also needs a payment card, so it is not available by 2026-12-30 either.
+- **Hetzner (ADR-0007's fallback):** in the EU and simple to run, but its sign-up is reported to need a payment card too, so it is not counted on by 2026-12-30 either.
 - **Free or paid PaaS:** rejected in ADR-0007, for reasons that still hold.
 
 ## Consequences
@@ -33,6 +33,6 @@ Negative / Risks:
 - The disk is 100 GB, against an estimated 40–60 GB for the full dataset plus indexes (System Design §7). Whether to upgrade the plan or move first is decided before the archive backfill starts.
 - amd64 instead of arm64: the development machine is arm64, so the images first run natively on the host. An arm64 build is needed before the move.
 - The move costs a capture gap from the moment the capture stops on the old host until it polls on the new one: the full dump, its copy and restore, and the copy of the file cache. With the full archive loaded this takes hours, not minutes (an estimate, measured before the move). It is done at a quiet hour, and the gap shows in reconciliation like any feed outage (ADR-0008).
-- After the move, Oracle's idle reclaim applies again (PRD OQ-5); a reclaim means moving back to a paid VPS the same way.
+- After the move, Oracle's idle reclaim applies again (PRD OQ-5); a reclaim means moving back to a paid VPS the same way if the old disk can still be read; otherwise it is a restore after a host loss (System Design §8).
 - Contabo's terms, the PayPal payment and the specifications (x86_64, 6 vCPU, 12 GB, 100 GB) are unverified until the owner's check. If Contabo fails that check or the purchase fails, the same stack goes to another VPS provider that accepts PayPal, chosen during that check. If no host runs the capture before operating day 2027-01-01 starts, January 2027 cannot be reconciled in full before the deadline.
 - The host is still a single point of failure, as in ADR-0007.
