@@ -11,6 +11,7 @@ import {
   mapStop,
   newCollection,
   collectSnapshot,
+  readRealtimeTripIds,
   summarize,
 } from './mapping.mjs';
 
@@ -159,4 +160,55 @@ test('top ten unmapped IDs by frequency', () => {
   const r = summarize(c, { tripIndex: trips, stopIndex: stops, ...archive }).byJoin.trip_id;
   assert.equal(r.topUnmappedStopIds.length, 10);
   assert.deepEqual(r.topUnmappedStopIds[0], ['X11', 2]);
+});
+
+test('two trips colliding at two stations count as two trips', () => {
+  const r = summary([entity('T1', '20261203', ['S1', 'S2']), entity('T3', '20261203', ['S1', 'S2'])]).byJoin.trip_id;
+  assert.equal(r.collidingKeys, 2);
+  assert.equal(r.tripsInCollidingKeys, 2);
+});
+
+test("the feed's own realtime trip ID joins the realtime_trip_id column", () => {
+  const e = { tripUpdate: { trip: { tripId: 'X9', startDate: '20261203', realtimeTripId: 'R4' }, stopTimeUpdate: [{ stopId: 'S1' }] } };
+  const s = summary([e]).byJoin;
+  assert.equal(s.trip_id.tripsMapped, 0);
+  assert.equal(s.realtime_trip_id.tripsMapped, 0);
+  assert.equal(s.feed_realtime_trip_id.tripsMapped, 1);
+  assert.equal(s.either.tripsMapped, 1);
+});
+
+// Hand-built protobuf bytes: a decoder generated from the GTFS-Realtime schema would drop field 1003.
+const varint = (n) => {
+  const out = [];
+  for (; n >= 0x80; n = Math.floor(n / 128)) out.push((n & 0x7f) | 0x80);
+  return [...out, n];
+};
+const lengthDelimited = (field, bytes) => [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+const text = (s) => [...Buffer.from(s)];
+
+test('reads field 1003 of TripDescriptor and skips trips without it', () => {
+  const withId = [
+    ...lengthDelimited(1, text('313310702')),
+    ...lengthDelimited(3, text('20261203')),
+    32, 0, // schedule_relationship: a varint field the reader must step over
+    ...lengthDelimited(1003, [...lengthDelimited(1, text('IFF:SPR:5889')), ...lengthDelimited(2, text('5889'))]),
+  ];
+  const without = [...lengthDelimited(1, text('313310703')), ...lengthDelimited(3, text('20261203'))];
+  const entityOf = (trip) => lengthDelimited(2, lengthDelimited(3, lengthDelimited(1, trip)));
+  const feed = Uint8Array.from([...entityOf(withId), ...entityOf(without)]);
+  assert.deepEqual(readRealtimeTripIds(feed), new Map([['20261203|313310702', 'IFF:SPR:5889']]));
+});
+
+test('lists station codes absent even ignoring case, with their stop updates', () => {
+  const stops2 = buildStopIndex([
+    { stop_id: 'S1', zone_id: 'IFF:ut' },
+    { stop_id: 'S8', zone_id: 'IFF:zzz' },
+    { stop_id: 'S9', zone_id: 'IFF:zzz' },
+  ]);
+  const c = newCollection();
+  collectSnapshot(c, [entity('T1', '20261203', ['S1', 'S8']), entity('T4', '20261203', ['S9'])]);
+  const r = summarize(c, { tripIndex: trips, stopIndex: stops2, ...archive }).byJoin.trip_id;
+  assert.deepEqual(r.absentStationCodes, [['zzz', 2]]);
+  assert.equal(r.stopUpdatesWithFullKey, 3);
+  assert.equal(r.stopUpdatesWithFullKeyAndArchiveStation, 1);
 });

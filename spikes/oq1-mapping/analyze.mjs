@@ -4,12 +4,13 @@ import { spawn } from 'node:child_process';
 import { createGunzip } from 'node:zlib';
 import { parse } from 'csv-parse';
 import GtfsRealtimeBindings from 'gtfs-realtime-bindings';
-import { buildStopIndex, buildTripIndex, collectSnapshot, newCollection, summarize } from './mapping.mjs';
+import { buildStopIndex, buildTripIndex, collectSnapshot, newCollection, readRealtimeTripIds, summarize } from './mapping.mjs';
 
 const CACHE = new URL('../../.cache/', import.meta.url).pathname;
 const SCHEDULE_CANCELED = GtfsRealtimeBindings.transit_realtime.TripDescriptor.ScheduleRelationship.CANCELED;
 
-// shortcut: needs the system `unzip`, no zip package is chosen before `reference` (M2) needs one.
+// shortcut: needs the system `unzip` and no zip package is chosen; upgrade to a zip package when the
+// worker has to read the static GTFS file (System Design §5.3).
 async function* zipRows(entry) {
   const child = spawn('unzip', ['-p', `${CACHE}gtfs-nl.zip`, entry], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exit = new Promise((resolve) => child.on('close', resolve));
@@ -20,10 +21,15 @@ async function* zipRows(entry) {
 const collection = newCollection();
 const files = readdirSync(`${CACHE}feed`).filter((f) => f.endsWith('.pb')).sort();
 for (const f of files) {
-  const msg = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(readFileSync(`${CACHE}feed/${f}`));
+  const bytes = readFileSync(`${CACHE}feed/${f}`);
+  const msg = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(bytes);
+  const realtimeIds = readRealtimeTripIds(bytes); // the decoder drops this field
   const entities = msg.entity.map((e) => {
     const tu = e.tripUpdate;
-    if (tu?.trip) tu.trip.scheduleRelationship = tu.trip.scheduleRelationship === SCHEDULE_CANCELED ? 'CANCELED' : 'OTHER';
+    if (tu?.trip) {
+      tu.trip.scheduleRelationship = tu.trip.scheduleRelationship === SCHEDULE_CANCELED ? 'CANCELED' : 'OTHER';
+      tu.trip.realtimeTripId = realtimeIds.get(`${tu.trip.startDate}|${tu.trip.tripId}`);
+    }
     return e;
   });
   collectSnapshot(collection, entities);

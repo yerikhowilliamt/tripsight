@@ -2,7 +2,11 @@
 
 export const MIN_FEED_INTERVAL_MS = 600_000;
 export const FEED_URL = 'https://gtfs.ovapi.nl/nl/trainUpdates.pb';
-export const JOINS = ['trip_id', 'realtime_trip_id', 'either'];
+// Each join names what the feed's ID is compared with. `trip_id` and `realtime_trip_id` compare the
+// feed's trip_id with that column of trips.txt. `feed_realtime_trip_id` compares the feed's own
+// realtime trip ID (field 1003 of TripDescriptor, outside the GTFS-Realtime schema) with the
+// realtime_trip_id column. `either` maps a trip if any of the three does.
+export const JOINS = ['trip_id', 'realtime_trip_id', 'feed_realtime_trip_id', 'either'];
 
 // The contact URL is an input, never a default: the rules forbid a personal name or email in it.
 export function buildFeedRequest({ userAgent, etag }) {
@@ -49,10 +53,12 @@ export function buildStopIndex(rows) {
   return new Map(rows.map((r) => [r.stop_id, r.zone_id]));
 }
 
-export function mapTrip(index, tripId, join) {
+export function mapTrip(index, tripId, join, realtimeTripId) {
+  const uses = (j) => join === j || join === 'either';
   const names = [];
-  if (join !== 'realtime_trip_id' && index.byTripId.has(tripId)) names.push(index.byTripId.get(tripId));
-  if (join !== 'trip_id' && index.byRealtimeId.has(tripId)) names.push(index.byRealtimeId.get(tripId));
+  if (uses('trip_id') && index.byTripId.has(tripId)) names.push(index.byTripId.get(tripId));
+  if (uses('realtime_trip_id') && index.byRealtimeId.has(tripId)) names.push(index.byRealtimeId.get(tripId));
+  if (uses('feed_realtime_trip_id') && index.byRealtimeId.has(realtimeTripId)) names.push(index.byRealtimeId.get(realtimeTripId));
   if (names.length === 0) return { reason: 'no_trip_row' };
   const name = names.find((n) => /^\d+$/.test(n ?? ''));
   if (name === undefined) return { reason: 'no_numeric_train_number' };
@@ -67,6 +73,60 @@ export function mapStop(stopIndex, stopId) {
   return { stationCode: zone.slice(4) };
 }
 
+// The length-delimited fields of one protobuf message, as [field number, bytes].
+function* lengthDelimitedFields(buf) {
+  let i = 0;
+  const varint = () => {
+    let value = 0;
+    for (let shift = 0, byte = 0x80; byte & 0x80; shift += 7) {
+      byte = buf[i++];
+      value += (byte & 0x7f) * 2 ** shift;
+    }
+    return value;
+  };
+  while (i < buf.length) {
+    const tag = varint();
+    const wireType = tag & 7;
+    if (wireType === 0) varint();
+    else if (wireType === 1) i += 8;
+    else if (wireType === 5) i += 4;
+    else if (wireType === 2) {
+      const length = varint();
+      yield [tag >>> 3, buf.subarray(i, i + length)];
+      i += length;
+    } else throw new Error(`Unsupported protobuf wire type ${wireType}`);
+  }
+}
+
+// The feed's own realtime trip ID is field 1003 of TripDescriptor, which is not in the GTFS-Realtime
+// schema, so the generated decoder drops it. Its meaning is inferred from its contents (sub-field 1
+// holds an `IFF:...` ID), not from a published definition. Returns `start_date|trip_id` → ID.
+export function readRealtimeTripIds(feed) {
+  const text = (bytes) => new TextDecoder().decode(bytes);
+  const ids = new Map();
+  for (const [entityField, entity] of lengthDelimitedFields(feed)) {
+    if (entityField !== 2) continue; // FeedMessage.entity
+    for (const [updateField, update] of lengthDelimitedFields(entity)) {
+      if (updateField !== 3) continue; // FeedEntity.trip_update
+      for (const [tripField, trip] of lengthDelimitedFields(update)) {
+        if (tripField !== 1) continue; // TripUpdate.trip
+        let tripId;
+        let startDate;
+        let realtimeTripId;
+        for (const [field, value] of lengthDelimitedFields(trip)) {
+          if (field === 1) tripId = text(value);
+          else if (field === 3) startDate = text(value);
+          else if (field === 1003) {
+            for (const [subField, id] of lengthDelimitedFields(value)) if (subField === 1) realtimeTripId = text(id);
+          }
+        }
+        if (realtimeTripId) ids.set(`${startDate}|${tripId}`, realtimeTripId);
+      }
+    }
+  }
+  return ids;
+}
+
 export function newCollection() {
   return { trips: new Map(), stopUpdates: new Map() };
 }
@@ -77,10 +137,10 @@ export function collectSnapshot(collection, entities) {
   for (const e of entities) {
     const tu = e.tripUpdate;
     if (!tu?.trip) continue;
-    const { tripId, startDate, scheduleRelationship } = tu.trip;
+    const { tripId, startDate, scheduleRelationship, realtimeTripId } = tu.trip;
     const tripKey = `${startDate}|${tripId}`;
     const canceled = scheduleRelationship === 'CANCELED' || scheduleRelationship === 3;
-    if (!collection.trips.has(tripKey)) collection.trips.set(tripKey, { startDate, tripId, canceled });
+    if (!collection.trips.has(tripKey)) collection.trips.set(tripKey, { startDate, tripId, realtimeTripId, canceled });
     else if (canceled) collection.trips.get(tripKey).canceled = true;
     for (const stu of tu.stopTimeUpdate ?? []) {
       const stopId = stu.stopId || undefined;
@@ -109,7 +169,7 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
   const byJoin = {};
 
   for (const join of JOINS) {
-    const tripMap = new Map(trips.map((t) => [`${t.startDate}|${t.tripId}`, mapTrip(tripIndex, t.tripId, join)]));
+    const tripMap = new Map(trips.map((t) => [`${t.startDate}|${t.tripId}`, mapTrip(tripIndex, t.tripId, join, t.realtimeTripId)]));
     const tripReasons = new Map();
     const unmappedTripIds = new Map();
     for (const t of trips) {
@@ -119,10 +179,11 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
     const stopReasons = new Map();
     const unmappedStopIds = new Map();
     const keys = new Map();
-    const stationCodes = new Set();
+    const stationCounts = new Map();
     let tripMappedStops = 0;
     let stationMappedStops = 0;
     let fullKeyStops = 0;
+    let fullKeyStopsInArchive = 0;
     for (const su of stopUpdates) {
       const tm = tripMap.get(`${su.startDate}|${su.tripId}`);
       const sm = mapStop(stopIndex, su.stopId);
@@ -130,18 +191,20 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
       else bump(unmappedTripIds, su.tripId);
       if (sm.stationCode !== undefined) {
         stationMappedStops++;
-        stationCodes.add(sm.stationCode);
+        bump(stationCounts, sm.stationCode);
       } else {
         bump(stopReasons, sm.reason);
         bump(unmappedStopIds, su.stopId ?? '(none)');
       }
       if (tm.trainNumber !== undefined && sm.stationCode !== undefined) {
         fullKeyStops++;
+        if (archiveLower.has(sm.stationCode.toLowerCase())) fullKeyStopsInArchive++;
         const key = `${su.startDate}|${tm.trainNumber}|${sm.stationCode}`;
         if (!keys.has(key)) keys.set(key, new Set());
-        keys.get(key).add(su.tripId);
+        keys.get(key).add(`${su.startDate}|${su.tripId}`);
       }
     }
+    const absentIgnoringCase = new Map([...stationCounts].filter(([c]) => !archiveLower.has(c.toLowerCase())));
     const collisions = [...keys.values()].filter((s) => s.size >= 2);
     const mappedTrains = new Set([...tripMap.values()].filter((m) => m.trainNumber !== undefined).map((m) => m.trainNumber));
     const byDate = {};
@@ -156,13 +219,16 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
       stopUpdatesWithMappedTrip: tripMappedStops,
       stopUpdatesWithMappedStation: stationMappedStops,
       stopUpdatesWithFullKey: fullKeyStops,
+      stopUpdatesWithFullKeyAndArchiveStation: fullKeyStopsInArchive,
       stopUnmappedReasons: Object.fromEntries(stopReasons),
       distinctKeys: keys.size,
       collidingKeys: collisions.length,
-      tripsInCollidingKeys: collisions.reduce((n, s) => n + s.size, 0),
-      liveStationCodes: stationCodes.size,
-      liveStationCodesAbsentExact: [...stationCodes].filter((c) => !archiveStations.has(c)).length,
-      liveStationCodesAbsentIgnoringCase: [...stationCodes].filter((c) => !archiveLower.has(c.toLowerCase())).length,
+      // Distinct trips: a pair of trips that collide at many stations is two trips, not one per key.
+      tripsInCollidingKeys: new Set(collisions.flatMap((s) => [...s])).size,
+      liveStationCodes: stationCounts.size,
+      liveStationCodesAbsentExact: [...stationCounts.keys()].filter((c) => !archiveStations.has(c)).length,
+      liveStationCodesAbsentIgnoringCase: absentIgnoringCase.size,
+      absentStationCodes: top(absentIgnoringCase, absentIgnoringCase.size),
       liveTrainNumbers: mappedTrains.size,
       liveTrainNumbersInArchive: [...mappedTrains].filter((n) => archiveTrainNumbers.has(n)).length,
       topUnmappedTripIds: top(unmappedTripIds, 10),

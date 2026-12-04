@@ -14,9 +14,10 @@ The owner's starting point is **95% of stop updates mapped**. Measured against t
 | Stop updates with a station code (stop-only share) | 153,975 | 154,442 | 99.70% |
 | Stop updates whose trip has a train number | 153,753 | 154,442 | 99.55% |
 | Trips with a train number | 10,997 | 11,094 | 99.13% |
+| Stop updates with the full key and a station code found in the archive's station list (letter case ignored) | 153,063 | 154,442 | 99.11% |
 
 - 169 of the 11,094 trips are marked `CANCELED`. They are counted like any other trip.
-- Both joins were measured. Only `trip_id` matches. The `realtime_trip_id` column matched **0 of 11,094** feed trips, so the union of the two joins equals the `trip_id` join.
+- Four joins were measured (see [Method](#method)). The feed's `trip_id` joins the `trip_id` column of `trips.txt` for 10,997 of 11,094 trips. The feed's own realtime trip ID joins the `realtime_trip_id` column for the same 10,997 trips. The feed's `trip_id` compared with the `realtime_trip_id` column matches **0** trips. The union of the joins maps the same 10,997 trips, so every share above is the same for each join that maps anything.
 - The share is not the same for every day: see [By operating day](#by-operating-day).
 
 ## Sample
@@ -24,7 +25,7 @@ The owner's starting point is **95% of stop updates mapped**. Measured against t
 - **Window:** planned 24 h, 2026-12-03 00:43:42 UTC to 2026-12-04 00:43:42 UTC. One snapshot at least every 600 s (feed courtesy limit is 30 s).
 - **Snapshots:** 103 feed responses saved (first 2026-12-03 00:43:43 UTC, last 2026-12-04 00:08:05 UTC). A full window at 600 s would hold about 144.
 - **Answers:** 103 answers with status 200 and **0 answers with status 304**: the feed changed between every two polls. One request failed (`UND_ERR_CONNECT_TIMEOUT`, 2026-12-03 12:38 UTC).
-- **Gaps** (times in Europe/Amsterdam, UTC+1; the capture ran on a laptop in UTC+7):
+- **Gaps** (times in Europe/Amsterdam, UTC+1):
 
   | From | To | Length | Cause |
   |---|---|---:|---|
@@ -40,8 +41,12 @@ The owner's starting point is **95% of stop updates mapped**. Measured against t
 
 - **Operating day** is the feed's `start_date`. It is never derived from a timestamp.
 - **Unit:** unique over the window. A trip is `(start_date, trip_id)`. A stop update is `(start_date, trip_id, stop_id)`. A trip that appears in 100 snapshots counts once.
-- **Static reference:** the GTFS file `gtfs-nl.zip` (Last-Modified 2026-12-02 17:20 GMT), downloaded once. `trips.txt` supplies `trip_short_name`, and `stops.txt` supplies `zone_id` of the form `IFF:<code>`.
-- **A trip is mapped** when its feed `trip_id` joins `trips.txt` (by `trip_id`, by `realtime_trip_id`, or by either) and `trip_short_name` holds digits only.
+- **Static reference:** the GTFS file `gtfs-nl.zip` (Last-Modified 2026-12-02 17:20 GMT). It was downloaded **twice**: the first copy, built from resumed downloads over several hours, was corrupt because the server replaced the file during the download, so it was discarded and the file was downloaded again from the start. The analysis uses the second copy. The resumed requests asked for no content encoding (a byte range cannot be taken from a gzip body), unlike the other requests. The project owner accepted both as exceptions to the rules on downloading once and on sending gzip. `trips.txt` supplies `trip_short_name`, and `stops.txt` supplies `zone_id` of the form `IFF:<code>`.
+- **A trip is mapped** when it joins `trips.txt` and `trip_short_name` holds digits only. The joins:
+  - `trip_id`: the feed's `trip_id` with the `trip_id` column.
+  - `realtime_trip_id`: the feed's `trip_id` with the `realtime_trip_id` column.
+  - `feed_realtime_trip_id`: the feed's own realtime trip ID with the `realtime_trip_id` column. This ID is field 1003 of the feed's trip descriptor, which is not in the GTFS-Realtime schema; the generated decoder drops it, so the analysis reads it from the raw bytes. What it is was inferred from its contents (`IFF:SPR:5889` next to the train number `5889`), not from a published definition.
+  - `either`: any of the three.
 - **A stop update has a station code** when its `stop_id` joins `stops.txt` and the row has a `zone_id` starting with `IFF:`.
 - **Full key** = a mapped trip and a station code on the same stop update.
 - **Station codes** are compared with the archive's station list (`stations-2023-09.csv`, column `code`) exactly, with a case-insensitive count beside it.
@@ -76,7 +81,7 @@ The static file is from 2026-12-02, so trips created after it appear as unmapped
 | `2026-12-03:IFF:IC:303658` | 14 |
 | `2026-12-03:IFF:SPR:304333` | 14 |
 
-These IDs use a different form from the mapped ones. A static file published after these trips were created could explain them; this was not tested, because the static file is downloaded once.
+These IDs use a different form from the mapped ones. A static file published after these trips were created could explain them; this was not tested, because no newer static file was downloaded.
 
 **Stop updates without a station code (467).**
 
@@ -89,9 +94,9 @@ The `stop_id` values with no row, by stop updates: `8000001` (71), `8841004` (42
 
 ## Findings
 
-1. **Station-code case differs between the two sources.** The live codes (`IFF:ht`) are lower case and the archive's (`HT`) are upper case. Compared exactly, **0 of 528** live station codes are found in the archive's station list. Ignoring case, 516 of 528 are found. 12 codes have no match even then; they were not listed in this run.
-2. **`realtime_trip_id` is not usable as the join.** It matched none of the 11,094 feed trips. Only `trip_id` joins.
-3. **Key collisions exist on the live side.** 687 of 151,253 distinct keys (0.45%) are claimed by two different trips on the same operating day, train number and station code. All 687 hold exactly two trips (1,374 trips). This is a live-side figure; the archive side of the ERD's duplicate-train-number question needs the archive load.
+1. **Station-code case differs between the two sources.** The live codes (`IFF:ht`) are lower case and the archive's (`HT`) are upper case. Compared exactly, **0 of 528** live station codes are found in the archive's station list; ignoring case, 516 of 528 are found. The ERD already stores `gtfs_stop.station_code` upper-cased, so the join is expected to be made on the upper-cased code. The 12 codes with no match even then carry 223 stop updates (0.14%): `asch` (71), `kohl` (71), `kmb` (29), `bpaf` (17), `berhbt` (16), `geisl` (4), `lrw` (4), `rbb` (3), `decin` (2), `dresd` (2), `praha` (2), `usti` (2). Several look like stations outside the Netherlands; this was not checked.
+2. **Two ways to join the trip ID, one that does not work.** The feed carries two trip IDs. The feed's `trip_id` joins the `trip_id` column, and the feed's own realtime trip ID joins the `realtime_trip_id` column, each for the same 10,997 of 11,094 trips. Comparing the feed's `trip_id` with the `realtime_trip_id` column matches none. A later design can use either ID. The second one is outside the GTFS-Realtime schema, so a decoder generated from that schema does not return it.
+3. **Key collisions exist on the live side.** 687 of 151,253 distinct keys (0.45%) are claimed by two different trips on the same operating day, train number and station code. These involve **54 distinct trips** (0.49% of 11,094), so the same pairs of trips collide at many stations. This is a live-side figure; the archive side of the ERD's duplicate-train-number question needs the archive load.
 4. **One station code can come from many `stop_id` values.** 698 of 809 `IFF:` zones in `stops.txt` have more than one `stop_id`. The 154,442 stop updates have 153,286 full keys but only 151,253 distinct keys; the 2,033 difference is collisions plus repeated stations within a trip, and was not split further.
 5. **Train-number overlap is indicative only.** 7,545 of 7,703 train numbers of mapped trips (97.95%) occur in the October 2026 services file. The file is from another month, so an absent number does not prove a mismatch.
 
@@ -99,7 +104,8 @@ The `stop_id` values with no row, by stop updates: `8000001` (71), `8841004` (42
 
 - 103 of about 144 possible snapshots, with gaps over the morning peak and part of the afternoon of the first day (see [Sample](#sample)).
 - One day, a Thursday and Friday in December; no weekend, no holiday, no disruption day was chosen.
-- Single static file, downloaded once (see [By operating day](#by-operating-day)).
+- Single static file, from one download (see [By operating day](#by-operating-day)).
+- A first version of the analysis compared only the feed's `trip_id` with both columns and read no other ID. It reported the `realtime_trip_id` column as unusable. That result was wrong and was replaced by the `feed_realtime_trip_id` join.
 - Stop updates are counted once each, so busy trips weigh by their number of stops, not by how often they changed.
 - The run does not test the join to archive rows, only to the archive's station list and train numbers.
 - `unzip` was used to read the static file (marked `shortcut:` in the analysis script).
