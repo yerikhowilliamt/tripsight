@@ -33,7 +33,9 @@ async function start(): Promise<void> {
 }
 
 start().catch((error: unknown) => {
-  // pino's default stream writes asynchronously, but pino flushes it when the process exits, so this line is out.
+  // pino has already queued this line as an asynchronous fs.write, so its flushSync calls write nothing. The line
+  // still arrives because Node finishes the work queued on its thread pool before the process ends (undocumented
+  // behaviour; the start-failure tests read this line, so a change in it fails them).
   pino().fatal({ err: error }, 'worker failed to start');
   process.exit(1);
 });
