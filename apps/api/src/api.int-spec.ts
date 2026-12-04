@@ -21,8 +21,8 @@ class AppProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly changes = new EventEmitter();
 
-  constructor(env: Record<string, string>) {
-    this.child = spawn(process.execPath, [MAIN], { env: { PATH: process.env.PATH ?? '', ...env } });
+  constructor(env: Record<string, string>, nodeArgs: string[] = []) {
+    this.child = spawn(process.execPath, [...nodeArgs, MAIN], { env: { PATH: process.env.PATH ?? '', ...env } });
     const collect = (chunk: Buffer): void => {
       this.output += chunk.toString();
       this.changes.emit('change');
@@ -92,7 +92,10 @@ describe('api process', () => {
   let postgis: PostgisContainer;
   const started: AppProcess[] = [];
 
-  async function startApi(overrides: Record<string, string | undefined> = {}): Promise<{
+  async function startApi(
+    overrides: Record<string, string | undefined> = {},
+    nodeArgs: string[] = [],
+  ): Promise<{
     app: AppProcess;
     port: number;
     metricsPort: number;
@@ -108,6 +111,7 @@ describe('api process', () => {
     };
     const app = new AppProcess(
       Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      nodeArgs,
     );
     started.push(app);
     return { app, port, metricsPort };
@@ -175,6 +179,15 @@ describe('api process', () => {
 
     // An open pool or listener keeps the process alive: pg drops an idle client only after 10 s.
     expect(await app.exitWithin(5_000)).toEqual({ code: 0, signal: null });
+  });
+
+  it('exits 0 on a SIGTERM sent in the same tick as the start line', async () => {
+    // The preload sends the signal inside the logger call that writes the line, so a handler installed after
+    // that call cannot catch it.
+    const { app } = await startApi({}, ['--require', path.join(__dirname, 'sigterm-on-started.cjs')]);
+
+    expect(await app.exitWithin(10_000)).toEqual({ code: 0, signal: null });
+    expect(app.output).toContain('"msg":"api started"');
   });
 
   it('exits non-zero and names a missing variable, in JSON and without printing any value', async () => {

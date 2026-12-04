@@ -17,7 +17,6 @@ async function start(): Promise<void> {
   app.useLogger(logger);
   await app.listen(config.port);
   const metrics = await startMetricsServer(config.metricsPort);
-  logger.log('api started');
 
   // Not enableShutdownHooks(): it ends the process with the signal or process.exit(). Here the process ends
   // on its own once the pool and both listeners are closed, so an exit code of 0 shows they were.
@@ -27,10 +26,12 @@ async function start(): Promise<void> {
       process.exitCode = 1;
     });
   });
+  // Written only now: a supervisor may send SIGTERM as soon as it reads this line.
+  logger.log('api started');
 }
 
 start().catch((error: unknown) => {
-  // pino's default destination writes synchronously, so this line is out before the exit.
+  // pino's default stream writes asynchronously, but pino flushes it when the process exits, so this line is out.
   pino().fatal({ err: error }, 'api failed to start');
   process.exit(1);
 });

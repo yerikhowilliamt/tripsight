@@ -23,8 +23,8 @@ class AppProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly changes = new EventEmitter();
 
-  constructor(env: Record<string, string>) {
-    this.child = spawn(process.execPath, [MAIN], { env: { PATH: process.env.PATH ?? '', ...env } });
+  constructor(env: Record<string, string>, nodeArgs: string[] = []) {
+    this.child = spawn(process.execPath, [...nodeArgs, MAIN], { env: { PATH: process.env.PATH ?? '', ...env } });
     const collect = (chunk: Buffer): void => {
       this.output += chunk.toString();
       this.changes.emit('change');
@@ -98,6 +98,7 @@ describe('worker process', () => {
 
   async function startWorker(
     overrides: Record<string, string | undefined> = {},
+    nodeArgs: string[] = [],
   ): Promise<{ app: AppProcess; metricsPort: number }> {
     const metricsPort = await freePort();
     const env: Record<string, string | undefined> = {
@@ -109,6 +110,7 @@ describe('worker process', () => {
     };
     const app = new AppProcess(
       Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      nodeArgs,
     );
     started.push(app);
     return { app, metricsPort };
@@ -164,6 +166,15 @@ describe('worker process', () => {
 
     // An open pool, Redis client or listener keeps the process alive; a Redis connection never times out.
     expect(await app.exitWithin(5_000)).toEqual({ code: 0, signal: null });
+  });
+
+  it('exits 0 on a SIGTERM sent in the same tick as the start line', async () => {
+    // The preload sends the signal inside the logger call that writes the line, so a handler installed after
+    // that call cannot catch it.
+    const { app } = await startWorker({}, ['--require', path.join(__dirname, 'sigterm-on-started.cjs')]);
+
+    expect(await app.exitWithin(10_000)).toEqual({ code: 0, signal: null });
+    expect(app.output).toContain('"msg":"worker started"');
   });
 
   it('exits non-zero and names a missing variable, in JSON and without printing any value', async () => {
