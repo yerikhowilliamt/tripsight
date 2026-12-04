@@ -1,8 +1,30 @@
 {
   "name": "tripsight",
   "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "jest --config jest.config.cjs",
+    "test:integration": "jest --config jest.integration.config.cjs",
+    "db:migrate": "npm run build && node --env-file-if-exists=.env packages/db/dist/migrate.js",
+    "build": "tsc -b"
+  },
   "devDependencies": {
+    "@types/jest": "30.0.0",
+    "@types/node": "24.19.4",
     "csv-parse": "^7.0.3",
-    "gtfs-realtime-bindings": "^3.0.0"
+    "eslint": "10.16.0",
+    "gtfs-realtime-bindings": "^3.0.0",
+    "jest": "30.5.2",
+    "ts-jest": "29.4.15",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0"
   }
 }

@@ -17,7 +17,7 @@ TripSight is a public, read-only dashboard for the punctuality of Dutch rail ser
 
 ## 2. Getting Started
 
-**Current state:** there is no code yet. Only the documents above exist.
+**Current state:** the workspace, the local Compose stack and `packages/db` (config, migration runner, test harness) exist. `apps/`, the schema beyond the PostGIS extension and everything after them are still to be built.
 
 **Prerequisites:**
 - Node.js 24 LTS and npm.
@@ -25,19 +25,19 @@ TripSight is a public, read-only dashboard for the punctuality of Dutch rail ser
 - git.
 - About 10 GB of free disk for a local sample: a few archive months plus one static GTFS file. A full local backfill needs an estimated 60 GB or more.
 
-**Setup (Planned)**, filled in by the first milestone:
+**Setup:**
 1. `npm ci` at the repository root, which installs every workspace.
-2. Copy `.env.example` to `.env` and fill in the values from the variables table below.
-3. `docker compose up -d` starts PostgreSQL + PostGIS and Redis.
-4. Run the migrations through the `packages/db` script.
-5. Start `api`, `worker` and `web` in development mode.
-6. Load one sample month through the admin endpoint or a CLI script.
+2. Copy `.env.example` to `.env`. The values in it are fake and made for local development.
+3. `docker compose up -d` starts PostgreSQL + PostGIS (on `127.0.0.1:5434`) and Redis (on `127.0.0.1:6379`). Both bind to the loopback interface only.
+4. `npm run db:migrate` builds `packages/db` and applies the pending migrations. A second run applies nothing.
+5. Start `api`, `worker` and `web` in development mode (Planned).
+6. Load one sample month through the admin endpoint or a CLI script (Planned).
 
-**Environment variables (Planned names).** `.env.example` lists them all with safe placeholder values. Real values are never committed.
+**Environment variables.** `.env.example` lists `DATABASE_URL` and `REDIS_URL`, the only two that exist so far, with fake values. The others are planned names. Real values are never committed.
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `DATABASE_URL` | api, worker | PostgreSQL connection string |
+| `DATABASE_URL` | api, worker, `db:migrate` | PostgreSQL connection string. Must start with `postgres://` or `postgresql://` |
 | `REDIS_URL` | api, worker | Redis connection string for BullMQ |
 | `ADMIN_TOKEN` | api | Bearer token for `/admin/*`. A secret |
 | `WEB_ORIGIN` | api | The allowed CORS origin of the web app |
@@ -138,17 +138,17 @@ An approval covers only the items it names.
 
 ## 7. Running & Testing
 
-**Planned commands.** The scripts do not exist yet; the first milestone adds them with these names:
+**Commands.** Run from the repository root. `npm run dev` does not exist yet (Planned, with the app shells).
 
 | Script (root `package.json`) | Does |
 |---|---|
-| `npm run dev` | Starts `api`, `worker` and `web` in watch mode, against the Compose services |
-| `npm run lint` | ESLint across workspaces |
-| `npm run typecheck` | `tsc --noEmit` across workspaces |
-| `npm test` | Unit tests |
-| `npm run test:integration` | Integration tests with Testcontainers (Docker must be running) |
-| `npm run db:migrate` | Applies pending migrations |
-| `npm run build` | Builds every workspace |
+| `npm run dev` | (Planned) Starts `api`, `worker` and `web` in watch mode, against the Compose services |
+| `npm run lint` | ESLint over the repository (`spikes/` is excluded) |
+| `npm run typecheck` | `tsc` without emitting, in every workspace, tests included |
+| `npm test` | Unit tests (`*.spec.ts`) |
+| `npm run test:integration` | Integration tests (`*.int-spec.ts`), each file on its own Testcontainers PostGIS container. Docker must be running |
+| `npm run db:migrate` | Builds, then applies pending migrations to `DATABASE_URL` (read from the environment or from `.env`) |
+| `npm run build` | `tsc -b` over the workspaces |
 
 **Testing rules:**
 - Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.
