@@ -3,8 +3,9 @@ import type { MigrationProvider } from 'kysely/migration';
 import { createDatabase } from './database';
 import { main, migrateToLatest } from './migrate';
 import { startPostgis, type PostgisContainer } from './testing/postgis-container';
+import type { Database } from './types';
 
-async function withDatabase<T>(url: string, run: (db: Kysely<unknown>) => Promise<T>): Promise<T> {
+async function withDatabase<T>(url: string, run: (db: Kysely<Database>) => Promise<T>): Promise<T> {
   const db = createDatabase(url);
   try {
     return await run(db);
@@ -13,9 +14,20 @@ async function withDatabase<T>(url: string, run: (db: Kysely<unknown>) => Promis
   }
 }
 
-async function countRows(db: Kysely<unknown>, query: ReturnType<typeof sql<{ n: string }>>): Promise<number> {
+async function countRows(db: Kysely<Database>, query: ReturnType<typeof sql<{ n: string }>>): Promise<number> {
   const { rows } = await query.execute(db);
   return Number(rows[0]?.n);
+}
+
+/** Runs the command with a failing provider and returns its exit code and what it wrote to stderr. */
+async function runCapturingStderr(url: string, provider: MigrationProvider): Promise<{ exitCode: number; written: string }> {
+  const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    const exitCode = await main({ DATABASE_URL: url }, provider);
+    return { exitCode, written: stderr.mock.calls.map(([chunk]) => String(chunk)).join('') };
+  } finally {
+    stderr.mockRestore();
+  }
 }
 
 describe('migration runner', () => {
@@ -56,10 +68,11 @@ describe('migration runner', () => {
       countRows(db, sql<{ n: string }>`SELECT count(*) AS n FROM kysely_migration`),
     );
 
-    expect(first.map((r) => r.status)).toEqual(['Success']);
+    expect(first.length).toBeGreaterThan(0);
+    expect(new Set(first.map((r) => r.status))).toEqual(new Set(['Success']));
     expect(second).toEqual([]);
     expect(exitCode).toBe(0);
-    expect(recorded).toBe(1);
+    expect(recorded).toBe(first.length);
   });
 
   it('fails the run, names the failing migration, exits non-zero and records nothing when a migration throws', async () => {
@@ -78,15 +91,7 @@ describe('migration runner', () => {
         }),
     };
 
-    const stderr = jest.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    let exitCode: number;
-    let written: string;
-    try {
-      exitCode = await main({ DATABASE_URL: url }, provider);
-      written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
-    } finally {
-      stderr.mockRestore();
-    }
+    const { exitCode, written } = await runCapturingStderr(url, provider);
     const state = await withDatabase(url, async (db) => ({
       recorded: await countRows(db, sql<{ n: string }>`SELECT count(*) AS n FROM kysely_migration`),
       marker: await countRows(
@@ -99,5 +104,30 @@ describe('migration runner', () => {
     expect(written).toContain('002_throws');
     expect(state.recorded).toBe(0);
     expect(state.marker).toBe(0);
+  });
+
+  it('logs the SQLSTATE and detail of a migration that fails in the database', async () => {
+    const url = await postgis.createDatabase({ migrate: false });
+    const provider: MigrationProvider = {
+      getMigrations: () =>
+        Promise.resolve({
+          '001_duplicate_key': {
+            up: async (db: Kysely<unknown>) => {
+              await sql`CREATE TABLE migration_marker (id integer PRIMARY KEY)`.execute(db);
+              await sql`INSERT INTO migration_marker VALUES (1), (1)`.execute(db);
+            },
+          },
+        }),
+    };
+
+    const { exitCode, written } = await runCapturingStderr(url, provider);
+
+    expect(exitCode).toBe(1);
+    expect(JSON.parse(written)).toEqual({
+      event: 'migration_failed',
+      message: expect.stringContaining('001_duplicate_key') as string,
+      code: '23505',
+      detail: 'Key (id)=(1) already exists.',
+    });
   });
 });

@@ -1,18 +1,19 @@
 import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
-import { POSTGIS_IMAGE } from './testing/postgis-container';
+import { INIT_DIRECTORY, POSTGIS_IMAGE } from './testing/postgis-container';
 
 const compose = readFileSync(path.join(__dirname, '../../../docker-compose.yml'), 'utf8');
+// The lines of the postgres service: from its key up to the next line indented less than its settings.
+const postgresService = /^ {2}postgres:\n((?: {4,}.*\n)+)/m.exec(compose)?.[1] ?? '';
 
 describe('docker-compose.yml', () => {
   it('runs the same PostGIS image as the test harness', () => {
-    const image = /^\s+image: (imresamu\/postgis\S+)$/m.exec(compose)?.[1];
-
-    expect(image).toBe(POSTGIS_IMAGE);
+    expect(/^ {4}image: (\S+)$/m.exec(postgresService)?.[1]).toBe(POSTGIS_IMAGE);
   });
 
-  it('disables the image init script so the database holds only what the migrations create', () => {
-    // The script installs postgis_topology, the tiger geocoder and a template database, none of which the ERD lists.
-    expect(compose).toMatch(/^\s+tmpfs:\s*\n\s+- \/docker-entrypoint-initdb\.d\s*$/m);
+  it('empties the init directory of the postgres service, as the test harness does', () => {
+    // The image's init script would install postgis_topology, the tiger geocoder and a template database,
+    // none of which the ERD lists. The harness's own test shows what such a database holds.
+    expect(postgresService).toContain(`    tmpfs:\n      - ${INIT_DIRECTORY}\n`);
   });
 });
