@@ -1,0 +1,42 @@
+name: tripsight
+
+services:
+  postgres:
+    # PostGIS 3.5 on PostgreSQL 17; the official postgis/postgis image has no arm64 build (System Design §6).
+    image: imresamu/postgis:17-3.5@sha256:35fe7dceda62bfe7d2965b0ba78d915ff9f901b5e0466d633ecc58421b5b5210
+    environment:
+      POSTGRES_USER: tripsight
+      POSTGRES_PASSWORD: change-me-dev-only
+      POSTGRES_DB: tripsight
+    ports:
+      # 5434, not 5432: a PostgreSQL installed on the host often owns 5432.
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    # An empty init directory: the image's script would otherwise install postgis_topology, the tiger
+    # geocoder and a template database that the ERD does not list. Only migrations create objects.
+    tmpfs:
+      - /docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tripsight -d tripsight"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    # AOF and noeviction: BullMQ state must persist and never be evicted (System Design §9, Redis durability).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  pg-data:
+  redis-data:

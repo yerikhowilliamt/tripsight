@@ -17,7 +17,7 @@ TripSight is a public, read-only dashboard for the punctuality of Dutch rail ser
 
 ## 2. Getting Started
 
-**Current state:** there is no code yet. Only the documents above exist.
+**Current state:** the workspace, the local Compose stack, `packages/db` (config, migration runner, test harness, and the schema for the reference, live, data-quality and ingestion bookkeeping tables) and the shells of `api` and `worker` exist. The shells serve `health` and `/metrics` only. Queues, loaders, the live poll, public and admin endpoints, the archive and statistics tables, and `apps/web` are still to be built.
 
 **Prerequisites:**
 - Node.js 24 LTS and npm.
@@ -25,20 +25,23 @@ TripSight is a public, read-only dashboard for the punctuality of Dutch rail ser
 - git.
 - About 10 GB of free disk for a local sample: a few archive months plus one static GTFS file. A full local backfill needs an estimated 60 GB or more.
 
-**Setup (Planned)**, filled in by the first milestone:
+**Setup:**
 1. `npm ci` at the repository root, which installs every workspace.
-2. Copy `.env.example` to `.env` and fill in the values from the variables table below.
-3. `docker compose up -d` starts PostgreSQL + PostGIS and Redis.
-4. Run the migrations through the `packages/db` script.
-5. Start `api`, `worker` and `web` in development mode.
-6. Load one sample month through the admin endpoint or a CLI script.
+2. Copy `.env.example` to `.env`. The values in it are fake and made for local development.
+3. `docker compose up -d` starts PostgreSQL + PostGIS (on `127.0.0.1:5434`) and Redis (on `127.0.0.1:6379`). Both bind to the loopback interface only.
+4. `npm run db:migrate` rebuilds `packages/db` from a clean `dist/` and applies the pending migrations. A second run applies nothing.
+5. `npm run dev` builds once, then runs `tsc -b --watch` and starts `api` and `worker` with `node --watch`, both reading `.env`. `api` answers `GET /health` on `PORT` (3001) and serves `/metrics` on `METRICS_PORT` (9464). `worker` serves `/health` and `/metrics` on 9465, set by the script because both apps read the same `.env`. Ctrl-C stops all three processes. `web` is still to be built (Planned).
+6. Load one sample month through the admin endpoint or a CLI script (Planned).
 
-**Environment variables (Planned names).** `.env.example` lists them all with safe placeholder values. Real values are never committed.
+**Environment variables.** `.env.example` lists the variables that exist so far (`DATABASE_URL`, `REDIS_URL`, `PORT`, `METRICS_PORT`, `LOG_LEVEL`) with fake values. The others are planned names. Real values are never committed. Every existing variable is required: a missing or invalid one stops the process with a message that names the variable and never prints its value.
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `DATABASE_URL` | api, worker | PostgreSQL connection string |
-| `REDIS_URL` | api, worker | Redis connection string for BullMQ |
+| `DATABASE_URL` | api, worker, `db:migrate` | PostgreSQL connection string. Must start with `postgres://` or `postgresql://` |
+| `REDIS_URL` | worker (api later, once `admin` enqueues jobs) | Redis connection string for BullMQ. Must start with `redis://` or `rediss://` |
+| `PORT` | api | The public HTTP port, which serves `GET /health` |
+| `METRICS_PORT` | api, worker | The internal port of `/metrics`, and of the worker's `/health`. The api rejects a value equal to `PORT` |
+| `LOG_LEVEL` | api, worker | `fatal`, `error`, `warn`, `info`, `debug` or `trace` |
 | `ADMIN_TOKEN` | api | Bearer token for `/admin/*`. A secret |
 | `WEB_ORIGIN` | api | The allowed CORS origin of the web app |
 | `API_BASE_URL` | web | The API's base URL |
@@ -79,7 +82,7 @@ docker-compose.yml   Local stack; production uses the same services (ADR-0007)
 | Docker Compose, Caddy, Grafana Alloy | Local and production runtime, TLS, shipping telemetry |
 | GitHub Actions, GHCR | CI and container images |
 
-Every package in this table is a dependency still to be added. Adding each one needs the project owner's approval in the task that introduces it.
+Some packages in this table are not installed yet. Adding each one needs the project owner's approval in the task that introduces it.
 
 ## 5. Conventions
 
@@ -138,17 +141,17 @@ An approval covers only the items it names.
 
 ## 7. Running & Testing
 
-**Planned commands.** The scripts do not exist yet; the first milestone adds them with these names:
+**Commands.** Run from the repository root.
 
 | Script (root `package.json`) | Does |
 |---|---|
-| `npm run dev` | Starts `api`, `worker` and `web` in watch mode, against the Compose services |
-| `npm run lint` | ESLint across workspaces |
-| `npm run typecheck` | `tsc --noEmit` across workspaces |
-| `npm test` | Unit tests |
-| `npm run test:integration` | Integration tests with Testcontainers (Docker must be running) |
-| `npm run db:migrate` | Applies pending migrations |
-| `npm run build` | Builds every workspace |
+| `npm run dev` | Builds, then watches the sources and restarts `api` and `worker` on every change, against the Compose services and `.env`. The worker's `METRICS_PORT` is set to 9465 by the script. `web` is Planned |
+| `npm run lint` | ESLint over the repository (`spikes/` is excluded) |
+| `npm run typecheck` | `tsc` without emitting, in every workspace, tests included |
+| `npm test` | Unit tests (`*.spec.ts`) |
+| `npm run test:integration` | Builds with `tsc -b`, then runs the integration tests (`*.int-spec.ts`), each file on its own Testcontainers containers. The app tests start the built `api` and `worker` as processes. Docker must be running |
+| `npm run db:migrate` | Rebuilds from a clean `dist/`, then applies pending migrations to `DATABASE_URL` (read from the environment or from `.env`) |
+| `npm run build` | `tsc -b` over the workspaces |
 
 **Testing rules:**
 - Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.

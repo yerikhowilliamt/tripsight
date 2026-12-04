@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+
+# The token can only read the repository: no step publishes, comments or pushes.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # A hung run would otherwise use up to 360 minutes of the private repository's Actions quota.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      # Starts PostGIS and Redis with Testcontainers on the runner's Docker.
+      - run: npm run test:integration
+      - run: npm run build

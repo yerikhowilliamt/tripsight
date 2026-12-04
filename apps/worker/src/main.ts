@@ -1,0 +1,38 @@
+import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import { Logger } from 'nestjs-pino';
+import { pino } from 'pino';
+import { loadWorkerConfig } from './config';
+import { startOpsServer } from './ops-server';
+import { WorkerModule } from './worker.module';
+
+async function start(): Promise<void> {
+  const config = loadWorkerConfig(process.env);
+  // logger: false until pino takes over: Nest's own logger writes plain text, also when the start fails.
+  // abortOnError: false, so that a failed start reaches the handler below instead of process.abort().
+  // Nest declares its options as a class but reads them as a plain object.
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment
+  const app = await NestFactory.createApplicationContext(WorkerModule.register(config), {
+    logger: false,
+    abortOnError: false,
+  });
+  const logger = app.get(Logger);
+  app.useLogger(logger);
+  const ops = await startOpsServer(config.metricsPort);
+  logger.log('worker started');
+
+  // Not enableShutdownHooks(): it ends the process with the signal or process.exit(). Here the process ends
+  // on its own once the pool, the Redis client and the listener are closed, so an exit code of 0 shows they were.
+  process.once('SIGTERM', () => {
+    Promise.all([app.close(), new Promise((resolve) => ops.close(resolve))]).catch((error: unknown) => {
+      logger.error(error, 'worker shutdown failed');
+      process.exitCode = 1;
+    });
+  });
+}
+
+start().catch((error: unknown) => {
+  // pino's default destination writes synchronously, so this line is out before the exit.
+  pino().fatal({ err: error }, 'worker failed to start');
+  process.exit(1);
+});
