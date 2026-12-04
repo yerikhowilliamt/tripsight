@@ -148,7 +148,7 @@ export function newCollection() {
 // feed's start_date, never a date derived from a timestamp.
 // A stop update with neither a stop_id nor a stop_sequence has no identity (the real feed sends no
 // stop_sequence), so it is counted by position: the most such entries one snapshot holds for the trip.
-// That is a lower bound of the distinct updates, so every share of stop updates is an upper bound.
+// That is a lower bound of the distinct updates, so a share whose numerator holds none of them is an upper bound.
 export function collectSnapshot(collection, entities) {
   for (const e of entities) {
     const tu = e.tripUpdate;
@@ -269,7 +269,7 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
   return {
     trips: trips.length,
     canceledTrips: trips.filter((t) => t.canceled).length,
-    // A lower bound: see collectSnapshot. Every share of stop updates is therefore an upper bound.
+    // A lower bound: see collectSnapshot. A share whose numerator holds none of these updates is therefore an upper bound.
     stopUpdates: stopUpdates.length + withoutStopId,
     stopUpdatesWithoutStopId: withoutStopId,
     realtimeTripIdRows: {
