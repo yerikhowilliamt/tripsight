@@ -39,15 +39,27 @@ describe('constraints', () => {
   });
 
   it('seeds the data-quality rules DQ-001 to DQ-004, each applying to both tables', async () => {
-    const rules = await db.selectFrom('data_quality_rule').select(['rule_id', 'applies_to', 'description']).execute();
+    const rules = await db
+      .selectFrom('data_quality_rule')
+      .select(['rule_id', 'applies_to', 'description'])
+      .orderBy('rule_id')
+      .execute();
 
-    expect(rules.map(({ rule_id, applies_to }) => ({ rule_id, applies_to }))).toEqual([
-      { rule_id: 'DQ-001', applies_to: 'both' },
-      { rule_id: 'DQ-002', applies_to: 'both' },
-      { rule_id: 'DQ-003', applies_to: 'both' },
-      { rule_id: 'DQ-004', applies_to: 'both' },
+    // The conditions of ERD v1.1 §2, Data quality: the thresholds in them are what each rule means.
+    expect(rules).toEqual([
+      {
+        rule_id: 'DQ-001',
+        applies_to: 'both',
+        description: 'Arrival or departure delay ≥ 1440 minutes (the artefact of trains that cross midnight)',
+      },
+      { rule_id: 'DQ-002', applies_to: 'both', description: 'Arrival or departure delay < −60 minutes' },
+      { rule_id: 'DQ-003', applies_to: 'both', description: 'station_code not present in station' },
+      {
+        rule_id: 'DQ-004',
+        applies_to: 'both',
+        description: 'Planned time more than 30 hours after the start of the operating day, or before it',
+      },
     ]);
-    expect(rules.every((rule) => rule.description.length > 0)).toBe(true);
   });
 
   describe('station.location', () => {

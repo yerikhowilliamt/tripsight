@@ -7,9 +7,8 @@ import type { Database } from './types';
 // Objects that belong to an extension (PostGIS's spatial_ref_sys, its functions and types) are the
 // extension's, not ours: they are left out so that the lists below hold only what migrations create.
 function notInExtension(catalog: 'pg_class' | 'pg_type' | 'pg_proc', oid: string): RawBuilder<unknown> {
-  return sql.raw(
-    `NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = '${catalog}'::regclass AND d.objid = ${oid} AND d.deptype = 'e')`,
-  );
+  return sql`NOT EXISTS (SELECT 1 FROM pg_depend d
+    WHERE d.classid = ${catalog}::regclass AND d.objid = ${sql.ref(oid)} AND d.deptype = 'e')`;
 }
 
 const OUR_TABLES = sql`SELECT t.oid FROM pg_class t
@@ -100,8 +99,48 @@ async function catalog(db: Kysely<Database>) {
       db,
       sql`SELECT g.tgname FROM pg_trigger g WHERE g.tgrelid IN (${OUR_TABLES}) AND NOT g.tgisinternal`,
     ),
+    // A view's own rule is _RETURN, and views are listed under relations.
+    rules: await column(
+      db,
+      sql`SELECT r.rulename FROM pg_rewrite r WHERE r.ev_class IN (${OUR_TABLES}) AND r.rulename <> '_RETURN'`,
+    ),
+    rowSecurity: await column(
+      db,
+      sql`SELECT c.relname FROM pg_class c
+        WHERE c.oid IN (${OUR_TABLES}) AND (c.relrowsecurity OR c.relforcerowsecurity)`,
+    ),
+    policies: await column(db, sql`SELECT p.polname FROM pg_policy p WHERE p.polrelid IN (${OUR_TABLES})`),
+    unlogged: await column(
+      db,
+      sql`SELECT c.relname FROM pg_class c
+        WHERE c.relnamespace = 'public'::regnamespace AND c.relpersistence <> 'p'
+          AND ${notInExtension('pg_class', 'c.oid')}`,
+    ),
+    statistics: await column(
+      db,
+      sql`SELECT s.stxname FROM pg_statistic_ext s WHERE s.stxnamespace = 'public'::regnamespace`,
+    ),
+    collations: await column(
+      db,
+      sql`SELECT c.relname || '.' || a.attname FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        JOIN pg_type t ON t.oid = a.atttypid
+        WHERE c.oid IN (${ERD_TABLES}) AND a.attnum > 0 AND NOT a.attisdropped AND a.attcollation <> t.typcollation`,
+    ),
   };
 }
+
+// Kinds of object that no migration of ERD v1.1 creates, before or after the migrations.
+const ABSENT = {
+  functions: [],
+  triggers: [],
+  rules: [],
+  rowSecurity: [],
+  policies: [],
+  unlogged: [],
+  statistics: [],
+  collations: [],
+};
 
 describe('database schema', () => {
   let postgis: PostgisContainer;
@@ -129,6 +168,7 @@ describe('database schema', () => {
       };
       expect(before).toEqual({
         ...untouched,
+        ...ABSENT,
         extensions: ['plpgsql'],
         relations: [],
         partitionKeys: [],
@@ -136,12 +176,12 @@ describe('database schema', () => {
         columns: [],
         constraints: [],
         types: [],
-        functions: [],
-        triggers: [],
       });
-      // ERD v1.1 §2 (entities, columns) and §5 (keys, constraints, indexes); nothing of M3 or later.
+      // ERD v1.1 §2 (entities, columns) and §5 (keys, constraints, indexes). None of the archive, disruption,
+      // reconciliation or rollup tables, which later migrations add.
       expect(after).toEqual({
         ...untouched,
+        ...ABSENT,
         extensions: ['plpgsql', 'postgis'],
         relations: [
           'data_quality_rule r',
@@ -257,9 +297,19 @@ describe('database schema', () => {
           { typname: 'run_status', typtype: 'e', labels: ['queued', 'running', 'succeeded', 'failed'] },
           { typname: 'unmapped_kind', typtype: 'e', labels: ['trip', 'stop'] },
         ],
-        functions: [],
-        triggers: [],
       });
+    } finally {
+      await db.destroy();
+    }
+  });
+
+  it('returns a date and an array of dates as text, whatever the time zone of this process', async () => {
+    const db = createDatabase(await postgis.createDatabase({ migrate: false }));
+    try {
+      const { rows } = await sql<{ day: string; days: (string | null)[] }>`
+        SELECT DATE '2026-03-29' AS day, ARRAY[DATE '2026-03-29', NULL] AS days`.execute(db);
+
+      expect(rows).toEqual([{ day: '2026-03-29', days: ['2026-03-29', null] }]);
     } finally {
       await db.destroy();
     }
