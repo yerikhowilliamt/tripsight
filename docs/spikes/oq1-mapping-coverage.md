@@ -6,15 +6,22 @@
 
 ## Result
 
-The owner's starting point is **95% of stop updates mapped**. Measured against the full key (operating day, train number and station code), **99.25%** of stop updates map. The share that only needs a station code is **99.70%**.
+The owner's starting point is **95% of stop updates mapped**. Measured against the full key (operating day, train number and station code), **at most 98.70%** of stop updates map. The share that only needs a station code is **at most 99.14%**.
+
+The shares of stop updates are upper bounds. The feed sends stop updates with no `stop_id` and no `stop_sequence`, which cannot be told apart, so they are counted by position and only a lower bound of them (1,086) can be given. The total of stop updates is therefore at least 155,305, and each share is at most the figure shown (see [Method](#method) and finding 6).
+
+| Measure | Mapped | Total (at least) | Share (at most) |
+|---|---:|---:|---:|
+| Stop updates with the full key (operating day + train number + station code) | 153,286 | 155,305 | 98.70% |
+| Stop updates with a station code (stop-only share) | 153,975 | 155,305 | 99.14% |
+| Stop updates whose trip has a train number | 154,616 | 155,305 | 99.56% |
+| Stop updates with the full key and a station code found in the archive's station list (letter case ignored) | 153,063 | 155,305 | 98.56% |
+
+The shares of trips do not depend on this count:
 
 | Measure | Mapped | Total | Share |
 |---|---:|---:|---:|
-| Stop updates with the full key (operating day + train number + station code) | 153,286 | 154,442 | 99.25% |
-| Stop updates with a station code (stop-only share) | 153,975 | 154,442 | 99.70% |
-| Stop updates whose trip has a train number | 153,753 | 154,442 | 99.55% |
 | Trips with a train number | 10,997 | 11,094 | 99.13% |
-| Stop updates with the full key and a station code found in the archive's station list (letter case ignored) | 153,063 | 154,442 | 99.11% |
 
 - 169 of the 11,094 trips are marked `CANCELED`. They are counted like any other trip.
 - Four joins were measured (see [Method](#method)). The feed's `trip_id` joins the `trip_id` column of `trips.txt` for 10,997 of 11,094 trips. The feed's own realtime trip ID joins the `realtime_trip_id` column for the same 10,997 trips. The feed's `trip_id` compared with the `realtime_trip_id` column matches **0** trips. The union of the joins maps the same 10,997 trips, so every share above is the same for each join that maps anything.
@@ -35,12 +42,12 @@ The owner's starting point is **95% of stop updates mapped**. Measured against t
   | 01:08 (04 Dec) | 01:43 (04 Dec) | 35 min | no poll after 01:08: the laptop went to sleep before the window ended; the process was stopped by hand afterwards |
 
   The first gap covers the Dutch morning peak and the third covers part of the afternoon of 2026-12-03. The result is therefore not a full-day sample, and this study does not show whether coverage differs by hour.
-- **Trips and stop updates:** counted once over the whole window (see Method): 11,094 trips and 154,442 stop updates.
+- **Trips and stop updates:** counted once over the whole window (see Method): 11,094 trips and at least 155,305 stop updates.
 
 ## Method
 
 - **Operating day** is the feed's `start_date`. It is never derived from a timestamp.
-- **Unit:** unique over the window. A trip is `(start_date, trip_id)`. A stop update is `(start_date, trip_id, stop_id)`. A trip that appears in 100 snapshots counts once.
+- **Unit:** unique over the window. A trip is `(start_date, trip_id)`. A stop update is `(start_date, trip_id, stop_id)`. A trip that appears in 100 snapshots counts once. A stop update with neither a `stop_id` nor a `stop_sequence` has no identity, so it is counted by position: the most such entries one snapshot holds for the trip. That is a lower bound of the distinct updates, which makes every share of stop updates an upper bound.
 - **Static reference:** the GTFS file `gtfs-nl.zip` (Last-Modified 2026-12-02 17:20 GMT). It was downloaded **twice**: the first copy, built from resumed downloads over several hours, was corrupt because the server replaced the file during the download, so it was discarded and the file was downloaded again from the start. The analysis uses the second copy. The resumed requests asked for no content encoding (a byte range cannot be taken from a gzip body), unlike the other requests. The project owner accepted both as exceptions to the rules on downloading once and on sending gzip. `trips.txt` supplies `trip_short_name`, and `stops.txt` supplies `zone_id` of the form `IFF:<code>`.
 - **A trip is mapped** when it joins `trips.txt` and `trip_short_name` holds digits only. The joins:
   - `trip_id`: the feed's `trip_id` with the `trip_id` column.
@@ -83,11 +90,11 @@ The static file is from 2026-12-02, so trips created after it appear as unmapped
 
 These IDs use a different form from the mapped ones. A static file published after these trips were created could explain them; this was not tested, because no newer static file was downloaded.
 
-**Stop updates without a station code (467).**
+**Stop updates without a station code (at least 1,330).**
 
 | Reason | Stop updates |
 |---|---:|
-| No `stop_id` in the update | 223 |
+| No `stop_id` in the update (lower bound, see finding 6) | 1,086 |
 | `stop_id` has no row in `stops.txt` | 244 |
 
 The `stop_id` values with no row, by stop updates: `8000001` (71), `8841004` (42), `8843901` (42), `8846201` (42), `13150003` (26), `londs` (18), `4262827` (3).
@@ -95,10 +102,11 @@ The `stop_id` values with no row, by stop updates: `8000001` (71), `8841004` (42
 ## Findings
 
 1. **Station-code case differs between the two sources.** The live codes (`IFF:ht`) are lower case and the archive's (`HT`) are upper case. Compared exactly, **0 of 528** live station codes are found in the archive's station list; ignoring case, 516 of 528 are found. The ERD already stores `gtfs_stop.station_code` upper-cased, so the join is expected to be made on the upper-cased code. The 12 codes with no match even then carry 223 stop updates (0.14%): `asch` (71), `kohl` (71), `kmb` (29), `bpaf` (17), `berhbt` (16), `geisl` (4), `lrw` (4), `rbb` (3), `decin` (2), `dresd` (2), `praha` (2), `usti` (2). Several look like stations outside the Netherlands; this was not checked.
-2. **Two ways to join the trip ID, one that does not work.** The feed carries two trip IDs. The feed's `trip_id` joins the `trip_id` column, and the feed's own realtime trip ID joins the `realtime_trip_id` column, each for the same 10,997 of 11,094 trips. Comparing the feed's `trip_id` with the `realtime_trip_id` column matches none. A later design can use either ID. The second one is outside the GTFS-Realtime schema, so a decoder generated from that schema does not return it.
+2. **Two ways to join the trip ID, one that does not work.** The feed carries two trip IDs. The feed's `trip_id` joins the `trip_id` column, and the feed's own realtime trip ID joins the `realtime_trip_id` column, each for the same 10,997 of 11,094 trips. Comparing the feed's `trip_id` with the `realtime_trip_id` column matches none. A later design can use either ID. The second one is outside the GTFS-Realtime schema, so a decoder generated from that schema does not return it. A realtime trip ID is not unique in `trips.txt`: of the 7,703 IDs reached by the feed, 6,120 sit on more than one row (up to 82 rows for one ID), and no ID has rows with different train numbers.
 3. **Key collisions exist on the live side.** 687 of 151,253 distinct keys (0.45%) are claimed by two different trips on the same operating day, train number and station code. These involve **54 distinct trips** (0.49% of 11,094), so the same pairs of trips collide at many stations. This is a live-side figure; the archive side of the ERD's duplicate-train-number question needs the archive load.
-4. **One station code can come from many `stop_id` values.** 698 of 809 `IFF:` zones in `stops.txt` have more than one `stop_id`. The 154,442 stop updates have 153,286 full keys but only 151,253 distinct keys; the 2,033 difference is collisions plus repeated stations within a trip, and was not split further.
+4. **One station code can come from many `stop_id` values.** 698 of 809 `IFF:` zones in `stops.txt` have more than one `stop_id`. The 153,286 stop updates with a full key have only 151,253 distinct keys; the 2,033 difference is collisions plus repeated stations within a trip, and was not split further.
 5. **Train-number overlap is indicative only.** 7,545 of 7,703 train numbers of mapped trips (97.95%) occur in the October 2026 services file. The file is from another month, so an absent number does not prove a mismatch.
+6. **Stop updates without a `stop_id` cannot be counted exactly.** The feed sends no `stop_sequence` (0 of 6,973,419 entries) and 223 trips carry entries with no `stop_id`; both counts come from a one-off pass over the raw snapshots, not from the analysis script. At least 1,086 distinct stop updates have no `stop_id`. A first version merged them into one per trip (223), which understated the total and put the full-key share at 99.25%; the corrected figure is at most 98.70%. The effect is 0.55 percentage points, and the result stays above the starting point.
 
 ## Limits
 
@@ -107,6 +115,7 @@ The `stop_id` values with no row, by stop updates: `8000001` (71), `8841004` (42
 - Single static file, from one download (see [By operating day](#by-operating-day)).
 - A first version of the analysis compared only the feed's `trip_id` with both columns and read no other ID. It reported the `realtime_trip_id` column as unusable. That result was wrong and was replaced by the `feed_realtime_trip_id` join.
 - Stop updates are counted once each, so busy trips weigh by their number of stops, not by how often they changed.
+- The number of stop updates without a `stop_id` is a lower bound (a count by position, not by identity), so every share of stop updates is an upper bound.
 - The run does not test the join to archive rows, only to the archive's station list and train numbers.
 - `unzip` was used to read the static file (marked `shortcut:` in the analysis script).
 

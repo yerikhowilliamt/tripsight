@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { createGunzip } from 'node:zlib';
 import { parse } from 'csv-parse';
 import GtfsRealtimeBindings from 'gtfs-realtime-bindings';
-import { buildStopIndex, buildTripIndex, collectSnapshot, newCollection, readRealtimeTripIds, summarize } from './mapping.mjs';
+import { buildStopIndex, buildTripIndex, collectSnapshot, newCollection, readRealtimeTripIds, summarize, tripRowIsNeeded } from './mapping.mjs';
 
 const CACHE = new URL('../../.cache/', import.meta.url).pathname;
 const SCHEDULE_CANCELED = GtfsRealtimeBindings.transit_realtime.TripDescriptor.ScheduleRelationship.CANCELED;
@@ -36,10 +36,11 @@ for (const f of files) {
 }
 
 // Only trips the feed mentions are kept in memory; the index of every other trip is not needed.
-const wanted = new Set([...collection.trips.values()].map((t) => t.tripId));
+const feedTripIds = new Set([...collection.trips.values()].map((t) => t.tripId));
+const feedRealtimeTripIds = new Set([...collection.trips.values()].map((t) => t.realtimeTripId).filter(Boolean));
 const tripRows = [];
 for await (const r of zipRows('trips.txt')) {
-  if (wanted.has(r.trip_id) || wanted.has(r.realtime_trip_id)) tripRows.push(r);
+  if (tripRowIsNeeded(r, feedTripIds, feedRealtimeTripIds)) tripRows.push(r);
 }
 const stopRows = [];
 for await (const r of zipRows('stops.txt')) stopRows.push(r);

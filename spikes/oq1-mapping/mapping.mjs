@@ -37,15 +37,28 @@ export function applyFeedResponse(state, { status, etag }) {
   return next;
 }
 
-// trips.txt rows → train number per trip_id and per realtime_trip_id.
+// trips.txt rows → train number per trip_id and per realtime_trip_id. A realtime_trip_id can sit on
+// several rows, so the row count per ID and the IDs whose rows disagree on the train number are kept.
 export function buildTripIndex(rows) {
   const byTripId = new Map();
   const byRealtimeId = new Map();
+  const realtimeRows = new Map();
+  const conflictingRealtimeIds = new Set();
   for (const r of rows) {
     byTripId.set(r.trip_id, r.trip_short_name);
-    if (r.realtime_trip_id) byRealtimeId.set(r.realtime_trip_id, r.trip_short_name);
+    if (!r.realtime_trip_id) continue;
+    if (byRealtimeId.has(r.realtime_trip_id) && byRealtimeId.get(r.realtime_trip_id) !== r.trip_short_name) {
+      conflictingRealtimeIds.add(r.realtime_trip_id);
+    }
+    byRealtimeId.set(r.realtime_trip_id, r.trip_short_name);
+    realtimeRows.set(r.realtime_trip_id, (realtimeRows.get(r.realtime_trip_id) ?? 0) + 1);
   }
-  return { byTripId, byRealtimeId };
+  return { byTripId, byRealtimeId, realtimeRows, conflictingRealtimeIds };
+}
+
+// Keeps only the trips.txt rows a feed ID can reach, so the whole file never sits in memory.
+export function tripRowIsNeeded(row, feedTripIds, feedRealtimeTripIds) {
+  return feedTripIds.has(row.trip_id) || feedTripIds.has(row.realtime_trip_id) || feedRealtimeTripIds.has(row.realtime_trip_id);
 }
 
 // stops.txt rows → zone_id per stop_id.
@@ -128,11 +141,14 @@ export function readRealtimeTripIds(feed) {
 }
 
 export function newCollection() {
-  return { trips: new Map(), stopUpdates: new Map() };
+  return { trips: new Map(), stopUpdates: new Map(), unidentified: new Map() };
 }
 
 // Counts each trip and stop update once over the whole window. The operating day is the
 // feed's start_date, never a date derived from a timestamp.
+// A stop update with neither a stop_id nor a stop_sequence has no identity (the real feed sends no
+// stop_sequence), so it is counted by position: the most such entries one snapshot holds for the trip.
+// That is a lower bound of the distinct updates, so every share of stop updates is an upper bound.
 export function collectSnapshot(collection, entities) {
   for (const e of entities) {
     const tu = e.tripUpdate;
@@ -142,13 +158,19 @@ export function collectSnapshot(collection, entities) {
     const canceled = scheduleRelationship === 'CANCELED' || scheduleRelationship === 3;
     if (!collection.trips.has(tripKey)) collection.trips.set(tripKey, { startDate, tripId, realtimeTripId, canceled });
     else if (canceled) collection.trips.get(tripKey).canceled = true;
+    let withoutIdentity = 0;
     for (const stu of tu.stopTimeUpdate ?? []) {
       const stopId = stu.stopId || undefined;
+      if (!stopId && !stu.stopSequence) {
+        withoutIdentity++;
+        continue;
+      }
       const suKey = `${tripKey}|${stopId ?? `seq${stu.stopSequence}`}`;
       if (!collection.stopUpdates.has(suKey)) {
         collection.stopUpdates.set(suKey, { startDate, tripId, stopId });
       }
     }
+    if (withoutIdentity > (collection.unidentified.get(tripKey) ?? 0)) collection.unidentified.set(tripKey, withoutIdentity);
   }
 }
 
@@ -156,8 +178,8 @@ function top(counter, n) {
   return [...counter].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]))).slice(0, n);
 }
 
-function bump(map, key) {
-  map.set(key, (map.get(key) ?? 0) + 1);
+function bump(map, key, by = 1) {
+  map.set(key, (map.get(key) ?? 0) + by);
 }
 
 // stationCodes (live) and archive station list are compared exactly; the case-insensitive
@@ -166,6 +188,7 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
   const trips = [...collection.trips.values()];
   const stopUpdates = [...collection.stopUpdates.values()];
   const archiveLower = new Set([...archiveStations].map((s) => s.toLowerCase()));
+  const withoutStopId = [...collection.unidentified.values()].reduce((a, b) => a + b, 0);
   const byJoin = {};
 
   for (const join of JOINS) {
@@ -204,6 +227,12 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
         keys.get(key).add(`${su.startDate}|${su.tripId}`);
       }
     }
+    for (const [tripKey, n] of collection.unidentified) {
+      if (tripMap.get(tripKey).trainNumber !== undefined) tripMappedStops += n;
+      else bump(unmappedTripIds, collection.trips.get(tripKey).tripId, n);
+      bump(stopReasons, 'no_stop_id', n);
+      bump(unmappedStopIds, '(none)', n);
+    }
     const absentIgnoringCase = new Map([...stationCounts].filter(([c]) => !archiveLower.has(c.toLowerCase())));
     const collisions = [...keys.values()].filter((s) => s.size >= 2);
     const mappedTrains = new Set([...tripMap.values()].filter((m) => m.trainNumber !== undefined).map((m) => m.trainNumber));
@@ -240,7 +269,15 @@ export function summarize(collection, { tripIndex, stopIndex, archiveStations, a
   return {
     trips: trips.length,
     canceledTrips: trips.filter((t) => t.canceled).length,
-    stopUpdates: stopUpdates.length,
+    // A lower bound: see collectSnapshot. Every share of stop updates is therefore an upper bound.
+    stopUpdates: stopUpdates.length + withoutStopId,
+    stopUpdatesWithoutStopId: withoutStopId,
+    realtimeTripIdRows: {
+      ids: tripIndex.realtimeRows.size,
+      idsWithSeveralRows: [...tripIndex.realtimeRows.values()].filter((n) => n > 1).length,
+      maxRowsPerId: Math.max(0, ...tripIndex.realtimeRows.values()),
+      idsWithConflictingTrainNumber: tripIndex.conflictingRealtimeIds.size,
+    },
     byJoin,
   };
 }

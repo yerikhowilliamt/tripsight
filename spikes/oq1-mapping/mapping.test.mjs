@@ -13,6 +13,7 @@ import {
   collectSnapshot,
   readRealtimeTripIds,
   summarize,
+  tripRowIsNeeded,
 } from './mapping.mjs';
 
 // Obviously fake contact URL: the real value is the owner's decision.
@@ -211,4 +212,56 @@ test('lists station codes absent even ignoring case, with their stop updates', (
   assert.deepEqual(r.absentStationCodes, [['zzz', 2]]);
   assert.equal(r.stopUpdatesWithFullKey, 3);
   assert.equal(r.stopUpdatesWithFullKeyAndArchiveStation, 1);
+});
+
+const noId = (n) => Array.from({ length: n }, () => ({}));
+const withNoStopId = (tripId, startDate, snapshotsOfCounts) => {
+  const c = newCollection();
+  for (const n of snapshotsOfCounts) {
+    collectSnapshot(c, [{ tripUpdate: { trip: { tripId, startDate }, stopTimeUpdate: noId(n) } }]);
+  }
+  return c;
+};
+
+test('stop updates without a stop_id or stop_sequence are counted by position, per trip, as a lower bound', () => {
+  // Three snapshots hold 2, 5 and 3 such entries: the trip has at least 5 distinct updates, not 1.
+  const c = withNoStopId('T1', '20261203', [2, 5, 3]);
+  collectSnapshot(c, [entity('T1', '20261203', ['S1'])]);
+  const s = summarize(c, { tripIndex: trips, stopIndex: stops, ...archive });
+  assert.equal(s.stopUpdatesWithoutStopId, 5);
+  assert.equal(s.stopUpdates, 6);
+  const r = s.byJoin.trip_id;
+  assert.equal(r.stopUpdatesWithMappedTrip, 6);
+  assert.equal(r.stopUpdatesWithFullKey, 1);
+  assert.deepEqual(r.stopUnmappedReasons, { no_stop_id: 5 });
+  assert.deepEqual(r.topUnmappedStopIds, [['(none)', 5]]);
+});
+
+test('a stop update without a stop_id but with a stop_sequence keeps its own identity', () => {
+  const c = newCollection();
+  collectSnapshot(c, [{ tripUpdate: { trip: { tripId: 'T1', startDate: '20261203' }, stopTimeUpdate: [{ stopSequence: 4 }, { stopSequence: 7 }] } }]);
+  collectSnapshot(c, [{ tripUpdate: { trip: { tripId: 'T1', startDate: '20261203' }, stopTimeUpdate: [{ stopSequence: 7 }] } }]);
+  assert.equal(c.stopUpdates.size, 2);
+  assert.equal(c.unidentified.size, 0);
+});
+
+test('keeps the trips.txt rows a feed ID can reach, by either ID of the feed', () => {
+  const feedTripIds = new Set(['A']);
+  const feedRealtimeTripIds = new Set(['IFF:X:1']);
+  assert.equal(tripRowIsNeeded({ trip_id: 'A', realtime_trip_id: '' }, feedTripIds, feedRealtimeTripIds), true);
+  assert.equal(tripRowIsNeeded({ trip_id: 'B', realtime_trip_id: 'A' }, feedTripIds, feedRealtimeTripIds), true);
+  assert.equal(tripRowIsNeeded({ trip_id: 'B', realtime_trip_id: 'IFF:X:1' }, feedTripIds, feedRealtimeTripIds), true);
+  assert.equal(tripRowIsNeeded({ trip_id: 'B', realtime_trip_id: 'IFF:X:2' }, feedTripIds, feedRealtimeTripIds), false);
+});
+
+test('reports realtime_trip_id values that sit on several trips.txt rows', () => {
+  const index = buildTripIndex([
+    { trip_id: 'a', trip_short_name: '100', realtime_trip_id: 'R' },
+    { trip_id: 'b', trip_short_name: '100', realtime_trip_id: 'R' },
+    { trip_id: 'c', trip_short_name: '200', realtime_trip_id: 'Q' },
+    { trip_id: 'd', trip_short_name: '300', realtime_trip_id: 'Q' },
+    { trip_id: 'e', trip_short_name: '400', realtime_trip_id: '' },
+  ]);
+  const s = summarize(newCollection(), { tripIndex: index, stopIndex: stops, ...archive });
+  assert.deepEqual(s.realtimeTripIdRows, { ids: 2, idsWithSeveralRows: 2, maxRowsPerId: 2, idsWithConflictingTrainNumber: 1 });
 });
