@@ -19,7 +19,6 @@ async function start(): Promise<void> {
   const logger = app.get(Logger);
   app.useLogger(logger);
   const ops = await startOpsServer(config.metricsPort);
-  logger.log('worker started');
 
   // Not enableShutdownHooks(): it ends the process with the signal or process.exit(). Here the process ends
   // on its own once the pool, the Redis client and the listener are closed, so an exit code of 0 shows they were.
@@ -29,6 +28,8 @@ async function start(): Promise<void> {
       process.exitCode = 1;
     });
   });
+  // Written only now: a supervisor may send SIGTERM as soon as it reads this line.
+  logger.log('worker started');
 }
 
 start().catch((error: unknown) => {
