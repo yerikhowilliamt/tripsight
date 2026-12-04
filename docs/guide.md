@@ -157,6 +157,7 @@ An approval covers only the items it names.
 **Container images.** One `Dockerfile` builds both apps; the target picks the app.
 - `docker build --target api -t tripsight-api .` and `docker build --target worker -t tripsight-worker .` build them locally. Add `--platform linux/amd64` to get the platform production runs; without it, an Apple Silicon machine builds arm64.
 - An image holds the compiled `dist/` and the production dependencies only, and runs as the `node` user. `.dockerignore` is an allowlist: a file the build needs must be added to it.
+- A new workspace that `api` or `worker` uses must be named twice in the `Dockerfile`: its `package.json` in the `base` stage and its `dist/` in the `runtime` stage. Without them the image still builds, and fails at start with a missing module.
 - The worker image also runs the migrations: `docker run --rm -e DATABASE_URL=... <worker image> node packages/db/dist/migrate.js`.
 - CI's `images` job builds both for `linux/amd64` and pushes them as `ghcr.io/<owner>/tripsight-api:<commit SHA>` and `ghcr.io/<owner>/tripsight-worker:<commit SHA>`, the full 40-character SHA. It runs after `check` on every push to `dev` and `main`, and when started by hand (`workflow_dispatch`); never for a pull request.
 - The packages are private. Pulling one needs `docker login ghcr.io` with a classic personal access token limited to `read:packages`. The token is typed at the prompt and never written to a file of the repository.

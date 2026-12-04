@@ -2,6 +2,8 @@
 # Pinned by digest: the tag can be re-pointed, the digest cannot. The index holds linux/amd64 and linux/arm64.
 FROM node:24-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS base
 WORKDIR /app
+# Name every workspace api or worker uses twice: its package.json here and its dist/ in runtime. Without
+# them `npm ci` still succeeds, so the image builds and then fails at start with a missing module.
 COPY package.json package-lock.json ./
 COPY apps/api/package.json apps/api/
 COPY apps/worker/package.json apps/worker/
@@ -14,7 +16,8 @@ RUN npm run build
 
 # Production dependencies only: no compiler, test runner or linter reaches the images.
 FROM base AS runtime
-# Express's fallback error handler then answers without a stack trace.
+# No TripSight code reads it; libraries that do, Express among them, run in their production mode.
+# Nest's exception layer, not this variable, keeps stack traces out of responses.
 ENV NODE_ENV=production
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/packages/db/dist packages/db/dist
