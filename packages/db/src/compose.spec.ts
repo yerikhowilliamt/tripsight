@@ -59,6 +59,12 @@ describe('deploy/compose.yml', () => {
     expect(service('postgres').tmpfs).toEqual([INIT_DIRECTORY]);
   });
 
+  // The image's init server listens on the socket only; migrations connect over TCP, so a socket check says
+  // healthy about a second before they can connect.
+  it('asks postgres over TCP whether it is ready, not over the socket', () => {
+    expect([service('postgres').healthcheck?.test].flat().join(' ')).toMatch(/pg_isready -h 127\.0\.0\.1 /);
+  });
+
   // System Design §8: Docker's published ports bypass the host firewall, so a port on any other service is public.
   it('publishes TCP 80 and 443 on caddy and nothing on any other service (System Design §8)', () => {
     const published = Object.entries(services).filter(([, candidate]) => candidate.ports !== undefined);

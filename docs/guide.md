@@ -63,7 +63,7 @@ packages/
 docs/            The documents listed in §1
 docker-compose.yml   The local development stack
 Dockerfile           The api and worker images (targets `api` and `worker`)
-deploy/              The production stack: compose.yml, Caddyfile, .env.example, smoke.sh (ADR-0009)
+deploy/              The production stack: compose.yml, Caddyfile, .env.example, smoke.sh, deploy.sh, check-deploy.sh (ADR-0009)
 ```
 
 ## 4. Tech Stack
@@ -159,7 +159,7 @@ An approval covers only the items it names.
 - `docker build --target api -t tripsight-api .` and `docker build --target worker -t tripsight-worker .` build them locally. Add `--platform linux/amd64` to get the platform production runs; without it, an Apple Silicon machine builds arm64.
 - An image holds the compiled `dist/` and the production dependencies only, and runs as the `node` user. `.dockerignore` is an allowlist: a file the build needs must be added to it.
 - A new workspace that `api` or `worker` uses must be named twice in the `Dockerfile`: its `package.json` in the `base` stage and its `dist/` in the `runtime` stage. Without them the image still builds, and fails at start with a missing module.
-- The worker image also runs the migrations: `docker run --rm -e DATABASE_URL=... <worker image> node packages/db/dist/migrate.js`.
+- The worker image also runs the migrations. Against the production stack, run them from `deploy/` as a one-off container on the stack's network, where `postgres` resolves: `docker compose run --rm -T worker node packages/db/dist/migrate.js`. A bare `docker run` cannot reach the stack's `postgres`.
 - CI's `images` job builds both for `linux/amd64` and pushes them as `ghcr.io/<owner>/tripsight-api:<commit SHA>` and `ghcr.io/<owner>/tripsight-worker:<commit SHA>`, the full 40-character SHA. It runs after `check` on every push to `dev` and `main`, and when started by hand (`workflow_dispatch`); never for a pull request.
 - The packages are private. Pulling one needs `docker login ghcr.io` with a classic personal access token limited to `read:packages`. The token is typed at the prompt and never written to a file of the repository.
 
@@ -175,10 +175,32 @@ An approval covers only the items it names.
 | `POSTGRES_PASSWORD` | The database password. It goes into a URL, so use letters and digits only |
 | `LOG_LEVEL` | Optional, default `info` |
 
-- `DATABASE_URL` and `REDIS_URL` are built inside `compose.yml`. The stack runs no migrations: run them with the worker image, as above.
+- `DATABASE_URL` and `REDIS_URL` are built inside `compose.yml`. The stack itself runs no migrations: `deploy/deploy.sh` runs them (next block).
 - `deploy/smoke.sh` starts the stack with `docker compose up -d --wait`, then checks that `https://$API_DOMAIN/health` answers 200 through Caddy, that `/metrics` does not, that 5432, 6379, 9464, 3001 and 2019 are not published, and that Caddy started no HTTP/3 listener. It stops at the first failure. For `localhost` it trusts Caddy's own root certificate, so the TLS check stays real. A port that answers but that this stack does not publish (a PostgreSQL installed on the machine) is reported as a note, not a failure.
 - Local run: tag locally built images, for example `docker tag tripsight-api local/tripsight-api:smoke` (and the worker), set `IMAGE_REPO=local`, `TAG=smoke`, `API_DOMAIN=localhost` in `deploy/.env`, make sure ports 80 and 443 are free (the development stack does not use them), then run `deploy/smoke.sh`. Stop the stack with `docker compose down` in `deploy/`. Never add `-v`: it deletes the database volume.
 - To check the `linux/amd64` images from GHCR on an Apple Silicon machine, run `docker login ghcr.io`, pull the amd64 variant of each public image first (`docker pull --platform linux/amd64 <image>`: Compose keeps a local arm64 copy and then refuses the platform), then run `DOCKER_DEFAULT_PLATFORM=linux/amd64 COMPOSE_PROJECT_NAME=<another name> IMAGE_REPO=ghcr.io/<owner> TAG=<sha> deploy/smoke.sh`. Another project name keeps the volumes of the arm64 run apart. Everything runs under emulation, so the start takes about a minute and a half.
+
+**Deploy and rollback.** `deploy/deploy.sh` runs on the host and works in `deploy/`; `deploy/.env` must already hold `IMAGE_REPO`, `API_DOMAIN` and `POSTGRES_PASSWORD`. It needs no `TAG`: the script sets it.
+- `./deploy.sh <tag>` takes the full commit SHA of an image CI pushed. It stops at the first failing step:
+  1. `docker compose pull api worker`: both images of the tag.
+  2. `docker compose run --rm -T worker node packages/db/dist/migrate.js`: the migrations, from the new worker image.
+  3. Writes `TAG` and `PREVIOUS_TAG` (the tag that was running) to `deploy/.env`.
+  4. `./smoke.sh`: `docker compose up -d --wait`, then the checks of the smoke above, `https://$API_DOMAIN/health` included.
+- Steps 1 and 2 run before the stack or `deploy/.env` is touched. A tag that does not exist, or a migration that fails, leaves the running release serving. Deploying the tag that already runs keeps the old `PREVIOUS_TAG`.
+- `./deploy.sh --rollback` deploys `PREVIOUS_TAG` again: the same steps without the migrations. If step 3 or 4 of a deploy fails, run it to go back; it does not run by itself, so that its cause is not hidden.
+- **The migration rule.** Migrations are forward only. A rollback changes the images and never the schema, so every migration must keep working with the release before it: add a column or table first, and remove the old one a release later. Kysely refuses to run a worker image that lacks a migration the database already holds, so a rollback never runs migrations.
+- `deploy/check-deploy.sh` proves this on the development machine, against a throwaway `registry:2` on `127.0.0.1:5050`, in the Compose project `tripsight-deploy-check` (never `tripsight-prod`; it needs ports 80, 443 and 5050 free). It builds tag A from the repository, tag B with one more migration and tag C with a migration that throws, then plays: deploy A, deploy B, roll back, deploy a tag that does not exist, deploy C, and wrong arguments. For each it prints the tag before and after, whether the containers changed, the rows of `kysely_migration`, `deploy/.env` and the health check, and it exits 1 if any check fails. It removes its containers, volumes, registry and image tags when it ends.
+
+**First deploy on a new host** (the M2 deploy task). Every step runs on the host or changes a resource outside this repository, so each one needs the project owner's approval before it runs.
+1. Key-only SSH: copy the public key, set `PasswordAuthentication no` and `PermitRootLogin prohibit-password` in `/etc/ssh/sshd_config.d/`, then `sudo systemctl reload ssh`. Keep the first session open until a second one logs in.
+2. Firewall: `sudo ufw default deny incoming`, `sudo ufw allow 22/tcp`, `sudo ufw allow 80/tcp`, `sudo ufw allow 443/tcp`, `sudo ufw enable`. Docker's published ports bypass it, so the stack publishes only 80 and 443 (System Design §8).
+3. Docker Engine and the Compose plugin from Docker's own apt repository.
+4. `docker login ghcr.io` with the classic token limited to `read:packages`, typed at the prompt.
+5. From the development machine: `scp -r deploy <user>@<host>:` (without `deploy/.env`). Updating the scripts later is the same copy.
+6. On the host: `cp .env.example .env`, then set `IMAGE_REPO=ghcr.io/<owner>`, `API_DOMAIN=<the domain>` and `POSTGRES_PASSWORD` (letters and digits, for example `openssl rand -hex 24`). The file never leaves the host.
+7. The DNS `A` record of `API_DOMAIN` points at the host, and Caddy can get its certificate only once it does.
+8. `./deploy.sh <full commit SHA>`, from `deploy/`.
+9. From the development machine, scan all TCP ports of the host with `nmap` (a pinned image, chosen in that task): only 22, 80 and 443 may be open. Then check `https://<domain>/health` answers 200 and `/metrics` does not.
 
 **Testing rules:**
 - Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.
