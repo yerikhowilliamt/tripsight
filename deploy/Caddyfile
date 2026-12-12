@@ -1,0 +1,11 @@
+{
+	# HTTP/3 needs UDP 443, which is not published.
+	servers {
+		protocols h1 h2
+	}
+}
+
+# Only the api's public port is proxied. Its /metrics listener is another port that Caddy never routes to.
+{$API_DOMAIN} {
+	reverse_proxy api:3001
+}

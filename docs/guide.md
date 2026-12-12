@@ -61,8 +61,9 @@ packages/
   contracts/     zod schemas for API requests and responses, shared by api and web
   db/            Kysely database types, SQL migrations, shared SQL
 docs/            The documents listed in §1
-docker-compose.yml   Local stack; production uses the same services (ADR-0007)
+docker-compose.yml   The local development stack
 Dockerfile           The api and worker images (targets `api` and `worker`)
+deploy/              The production stack: compose.yml, Caddyfile, .env.example, smoke.sh (ADR-0009)
 ```
 
 ## 4. Tech Stack
@@ -161,6 +162,23 @@ An approval covers only the items it names.
 - The worker image also runs the migrations: `docker run --rm -e DATABASE_URL=... <worker image> node packages/db/dist/migrate.js`.
 - CI's `images` job builds both for `linux/amd64` and pushes them as `ghcr.io/<owner>/tripsight-api:<commit SHA>` and `ghcr.io/<owner>/tripsight-worker:<commit SHA>`, the full 40-character SHA. It runs after `check` on every push to `dev` and `main`, and when started by hand (`workflow_dispatch`); never for a pull request.
 - The packages are private. Pulling one needs `docker login ghcr.io` with a classic personal access token limited to `read:packages`. The token is typed at the prompt and never written to a file of the repository.
+
+**Production stack.** `deploy/` holds what the host runs; the local `docker-compose.yml` stays the development stack.
+- `deploy/compose.yml` runs `postgres`, `redis`, `api`, `worker` and `caddy` under the project name `tripsight-prod`, from the images above. Only `caddy` publishes ports, TCP 80 and 443; HTTP/3 (UDP 443) is off. Docker's published ports bypass the host firewall, so the spec in `packages/db/src/compose.spec.ts` fails if any other service gets a `ports` entry. Every service restarts unless stopped, has a health check and keeps at most five 10 MB log files.
+- Variables come from `deploy/.env`, copied from `deploy/.env.example` (the file is git-ignored). Compose stops before any container starts if one of the first four is empty:
+
+| Variable | Meaning |
+|---|---|
+| `IMAGE_REPO` | The registry path of the images without the image name, `ghcr.io/<owner>` |
+| `TAG` | The full commit SHA of the images to run |
+| `API_DOMAIN` | The host name Caddy serves and gets a certificate for. `localhost` for a local run |
+| `POSTGRES_PASSWORD` | The database password. It goes into a URL, so use letters and digits only |
+| `LOG_LEVEL` | Optional, default `info` |
+
+- `DATABASE_URL` and `REDIS_URL` are built inside `compose.yml`. The stack runs no migrations: run them with the worker image, as above.
+- `deploy/smoke.sh` starts the stack with `docker compose up -d --wait`, then checks that `https://$API_DOMAIN/health` answers 200 through Caddy, that `/metrics` does not, that 5432, 6379, 9464, 3001 and 2019 are not published, and that Caddy started no HTTP/3 listener. It stops at the first failure. For `localhost` it trusts Caddy's own root certificate, so the TLS check stays real. A port that answers but that this stack does not publish (a PostgreSQL installed on the machine) is reported as a note, not a failure.
+- Local run: tag locally built images, for example `docker tag tripsight-api local/tripsight-api:smoke` (and the worker), set `IMAGE_REPO=local`, `TAG=smoke`, `API_DOMAIN=localhost` in `deploy/.env`, make sure ports 80 and 443 are free (the development stack does not use them), then run `deploy/smoke.sh`. Stop the stack with `docker compose down` in `deploy/`. Never add `-v`: it deletes the database volume.
+- To check the `linux/amd64` images from GHCR on an Apple Silicon machine, run `docker login ghcr.io`, pull the amd64 variant of each public image first (`docker pull --platform linux/amd64 <image>`: Compose keeps a local arm64 copy and then refuses the platform), then run `DOCKER_DEFAULT_PLATFORM=linux/amd64 COMPOSE_PROJECT_NAME=<another name> IMAGE_REPO=ghcr.io/<owner> TAG=<sha> deploy/smoke.sh`. Another project name keeps the volumes of the arm64 run apart. Everything runs under emulation, so the start takes about a minute and a half.
 
 **Testing rules:**
 - Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.
