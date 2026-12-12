@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Plays deploy.sh through six scenarios on this machine, against a throwaway local registry, and prints for each
+# Plays deploy.sh through seven scenarios on this machine, against a throwaway local registry, and prints for each
 # one the tag before and after, the containers, the migration rows and the health check. Exits 1 if any check fails.
 # Needs Docker and ports 80, 443 and 5050 free. It touches only its own Compose project, registry and image tags.
 set -euo pipefail
@@ -22,7 +22,7 @@ cleanup() {
   docker ps -aq --filter "$filter" | xargs docker rm -f >/dev/null 2>&1 || true
   docker volume ls -q --filter "$filter" | xargs docker volume rm >/dev/null 2>&1 || true
   docker network ls -q --filter "$filter" | xargs docker network rm >/dev/null 2>&1 || true
-  docker rm -f "$registry_name" >/dev/null 2>&1 || true
+  docker rm -fv "$registry_name" >/dev/null 2>&1 || true
   docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^$registry/tripsight-(api|worker):check-" \
     | xargs docker rmi >/dev/null 2>&1 || true
   if [ -n "$work" ]; then rm -rf "$work"; fi
@@ -124,22 +124,35 @@ check "one migration was added" "$a_rows" "$((rows_a + 1))"
 check "A is remembered as the previous tag" "$a_env" "TAG=check-b PREVIOUS_TAG=check-a"
 check "health answers 200" "$a_health" 200
 
-scenario "3 roll back to A" --rollback
+# The tag that already runs, deployed again (the way out of a step 4 that failed for a passing reason): the
+# previous tag must survive, or the next rollback goes nowhere.
+scenario "3 deploy B again while B runs" check-b
+check "exit" "$(exit_kind "$code")" zero
+check "tag is B" "$a_tag" check-b
+check "no migration was added" "$a_rows" "$b_rows"
+check "the previous tag is still A" "$a_env" "TAG=check-b PREVIOUS_TAG=check-a"
+check "health answers 200" "$a_health" 200
+
+scenario "4 roll back to A" --rollback
 check "exit" "$(exit_kind "$code")" zero
 check "tag is A again" "$a_tag" check-a
 check "no migration ran" "$a_rows" "$b_rows"
 check "health answers 200" "$a_health" 200
 
-scenario "4 deploy a tag that does not exist" check-missing
+scenario "5 deploy a tag that does not exist" check-missing
 check "exit" "$(exit_kind "$code")" nonzero
+# It must be the pull that fails: the migration step would fail on a missing image too, but only after the pull passed.
+check "it stopped at step 1" "$(logged '1/4')$(logged '2/4')" yesno
 untouched
 
-scenario "5 deploy a tag whose migration throws" check-c
+# A compose.yml that changes postgres and redis, as a new release might: a failed deploy must still leave them alone.
+sed -i.bak 's/interval: 5s/interval: 6s/' compose.yml
+scenario "6 deploy a tag whose migration throws, with postgres and redis changed in compose.yml" check-c
 check "exit" "$(exit_kind "$code")" nonzero
 check "the failure is the injected migration" "$(logged check_fails)" yes
 untouched
 
-echo "== 6 wrong arguments"
+echo "== 7 wrong arguments"
 for arguments in "" "--bogus" "a;b" "check-a extra"; do
   b_ids="$(containers)"; b_env="$(env_tags)"
   set +e
@@ -155,4 +168,4 @@ for arguments in "" "--bogus" "a;b" "check-a extra"; do
 done
 
 if [ "$failures" -ne 0 ]; then echo "FAIL  $failures check(s) failed"; exit 1; fi
-echo "PASS  all six scenarios"
+echo "PASS  all seven scenarios"

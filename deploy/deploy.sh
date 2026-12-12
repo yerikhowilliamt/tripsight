@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploys one image tag, or rolls back to the previous one. Run on the host, from anywhere; it works in deploy/.
-# Everything that can fail (pull, migrations) runs before the stack or deploy/.env is touched, so a failure
-# leaves the old release serving. It stops at the first failing step.
+# Everything that can fail (pull, migrations) runs before the running containers or deploy/.env are touched, so a
+# failure leaves the old release serving. A changed postgres or redis service in compose.yml is applied only by the
+# restart in step 4. It stops at the first failing step.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -49,7 +50,10 @@ if $rollback; then
   echo "==> 2/4 migrations skipped: a rollback changes the images, never the schema"
 else
   echo "==> 2/4 run the migrations from the new worker image"
-  docker compose run --rm -T worker node packages/db/dist/migrate.js
+  # --no-recreate and --no-deps: `compose run` alone recreates a running postgres or redis whose compose.yml
+  # entry changed, before the migration has even run. These start them only if they do not exist (first deploy).
+  docker compose up -d --wait --no-recreate postgres redis
+  docker compose run --rm --no-deps -T worker node packages/db/dist/migrate.js
 fi
 
 # The first write to deploy/.env. Deploying the running tag again keeps the old PREVIOUS_TAG, so a rollback survives it.
