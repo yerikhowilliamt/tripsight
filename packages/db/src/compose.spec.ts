@@ -26,16 +26,25 @@ interface Service {
   ports?: unknown[];
   network_mode?: string;
   restart?: string;
-  healthcheck?: unknown;
+  healthcheck?: { test?: string | string[]; disable?: boolean };
   logging?: unknown;
   tmpfs?: string[];
+  volumes?: string[];
   environment?: Record<string, string>;
 }
 
-// Parsed, not matched line by line: a `ports` entry hidden behind an alias or a blank line must still be seen.
-const services = (
-  parse(readFileSync(path.join(root, 'deploy/compose.yml'), 'utf8')) as { services: Record<string, Service> }
-).services;
+interface ComposeFile {
+  name?: string;
+  include?: unknown;
+  services: Record<string, Service & { extends?: unknown }>;
+  volumes?: Record<string, unknown>;
+}
+
+// Parsed, not matched line by line: a `ports` entry hidden behind a blank line must still be seen. `merge: true`
+// makes the parser copy a `<<: *anchor` block into its service, as Compose does; without it a `ports` entry that
+// arrives through a merge key would be invisible here and still be published.
+const production = parse(readFileSync(path.join(root, 'deploy/compose.yml'), 'utf8'), { merge: true }) as ComposeFile;
+const services = production.services;
 
 function service(name: string): Service {
   const found = services[name];
@@ -58,6 +67,14 @@ describe('deploy/compose.yml', () => {
     expect(service('caddy').ports).toEqual(['80:80', '443:443']);
   });
 
+  // The parser cannot follow these: another file or another service's definition could bring a `ports` entry.
+  it('uses no `extends` and no `include`, so every published port is written in this file', () => {
+    expect(production.include).toBeUndefined();
+    expect(Object.values(services).map((candidate) => candidate.extends)).toEqual(
+      Object.values(services).map(() => undefined),
+    );
+  });
+
   it('puts no service on the host network, which would publish every port it listens on', () => {
     expect(Object.values(services).map((candidate) => candidate.network_mode)).toEqual(
       Object.values(services).map(() => undefined),
@@ -71,19 +88,36 @@ describe('deploy/compose.yml', () => {
     expect(command[command.indexOf('--maxmemory-policy') + 1]).toBe('noeviction');
   });
 
-  it.each(['postgres', 'redis', 'api', 'worker', 'caddy'])(
+  // The names come from the file, so a service added later (Grafana Alloy, System Design §3) is held to the same rules.
+  it.each(Object.keys(services))(
     'gives %s a restart policy, a health check and a log limit of five 10 MB files',
     (name) => {
       const current = service(name);
 
       expect(current.restart).toBe('unless-stopped');
-      expect(current.healthcheck).toBeDefined();
+      // Compose reads `test: [NONE]` and `disable: true` as no health check at all.
+      const test = [current.healthcheck?.test ?? []].flat();
+      expect(test.length).toBeGreaterThan(0);
+      expect(test[0]).not.toBe('NONE');
+      expect(current.healthcheck?.disable).not.toBe(true);
       expect(current.logging).toEqual({ driver: 'json-file', options: { 'max-size': '10m', 'max-file': '5' } });
     },
   );
 
+  // A host that starts on a different project name or without its data volumes starts an empty database.
+  it('keeps the project name and mounts the named volumes that hold the data and the certificates', () => {
+    expect(production.name).toBe('tripsight-prod');
+    expect(service('postgres').volumes).toContain('pg-data:/var/lib/postgresql/data');
+    expect(service('redis').volumes).toContain('redis-data:/data');
+    expect(service('caddy').volumes).toContain('caddy-data:/data');
+    expect(Object.keys(production.volumes ?? {})).toEqual(
+      expect.arrayContaining(['pg-data', 'redis-data', 'caddy-data']),
+    );
+  });
+
   it('stops Compose before any container starts when a required variable is empty', () => {
     expect(service('postgres').environment?.POSTGRES_PASSWORD).toMatch(/^\$\{POSTGRES_PASSWORD:\?/);
+    expect(service('caddy').environment?.API_DOMAIN).toMatch(/^\$\{API_DOMAIN:\?/);
     expect(service('api').image).toMatch(/^\$\{IMAGE_REPO:\?.*\}\/tripsight-api:\$\{TAG:\?.*\}$/);
     expect(service('worker').image).toMatch(/^\$\{IMAGE_REPO:\?.*\}\/tripsight-worker:\$\{TAG:\?.*\}$/);
   });
