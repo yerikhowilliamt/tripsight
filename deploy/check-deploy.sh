@@ -147,6 +147,8 @@ untouched
 
 # A compose.yml that changes postgres and redis, as a new release might: a failed deploy must still leave them alone.
 sed -i.bak 's/interval: 5s/interval: 6s/' compose.yml
+# If the pattern stops matching (the file changed), nothing is tested here and the scenario would pass for nothing.
+check "the copy of compose.yml was changed" "$(cmp -s compose.yml compose.yml.bak && echo same || echo changed)" changed
 scenario "6 deploy a tag whose migration throws, with postgres and redis changed in compose.yml" check-c
 check "exit" "$(exit_kind "$code")" nonzero
 check "the failure is the injected migration" "$(logged check_fails)" yes
