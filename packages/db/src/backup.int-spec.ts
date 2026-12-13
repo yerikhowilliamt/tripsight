@@ -1,0 +1,346 @@
+import { spawnSync, execFileSync, type SpawnSyncReturns } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
+import { Client } from 'pg';
+import { createDatabase } from './database';
+import { migrateToLatest } from './migrate';
+import { INIT_DIRECTORY, POSTGIS_IMAGE } from './testing/postgis-container';
+
+// The scripts under test run exactly as on the host, against this container and with a local folder as the rclone
+// remote (production: B2). Nothing here calls the network.
+const deployDirectory = path.resolve(__dirname, '../../../deploy');
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Tables whose data must be in the dump, with the rows seeded below.
+const seeded: Record<string, number> = {
+  'public.station': 3,
+  'public.operator': 2,
+  'public.gtfs_trip': 3,
+  'public.observation_2026_11': 4,
+  'public.observation_2026_12': 3,
+  'public.ingestion_run': 2,
+  'public.ingestion_run_chunk': 4,
+  'public.live_unmapped': 2,
+  'public.disruption_test': 2,
+  'public.later_test': 2,
+};
+// Tables the dump must hold without data. `shard_*` are the partitions of archive_test: named so that the
+// exclusion pattern `archive_*` does not match them, so only the "and children" part of the option keeps them empty.
+const emptyInDump = ['public.archive_test', 'public.shard_2026_11', 'public.shard_2026_12', 'public.stats_test'];
+
+interface Run {
+  readonly status: number | null;
+  readonly output: string;
+}
+
+function run(result: SpawnSyncReturns<string>): Run {
+  return { status: result.status, output: `${result.stdout}${result.stderr}` };
+}
+
+describe('backup.sh and restore-check.sh', () => {
+  let container: StartedPostgreSqlContainer;
+  const workDirectories: string[] = [];
+
+  beforeAll(async () => {
+    container = await new PostgreSqlContainer(POSTGIS_IMAGE).withTmpFs({ [INIT_DIRECTORY]: '' }).start();
+    const db = createDatabase(container.getConnectionUri());
+    try {
+      await migrateToLatest(db);
+    } finally {
+      await db.destroy();
+    }
+    await seed();
+
+    // Pull once here, so that no test pays for it inside its own time limit.
+    const rcloneImage = /rclone_image='([^']+)'/.exec(readFileSync(path.join(deployDirectory, 'backup.sh'), 'utf8'))?.[1];
+    if (rcloneImage === undefined) throw new Error('backup.sh does not name its rclone image');
+    execFileSync('docker', ['pull', '-q', rcloneImage], { stdio: 'ignore' });
+  }, 180_000);
+
+  afterAll(async () => {
+    await container.stop();
+    for (const directory of workDirectories) rmSync(directory, { recursive: true, force: true });
+  });
+
+  async function withClient<T>(database: string, work: (client: Client) => Promise<T>): Promise<T> {
+    const url = new URL(container.getConnectionUri());
+    url.pathname = `/${database}`;
+    const client = new Client({ connectionString: url.toString() });
+    await client.connect();
+    try {
+      return await work(client);
+    } finally {
+      await client.end();
+    }
+  }
+
+  async function seed(): Promise<void> {
+    await withClient(container.getDatabase(), async (client) => {
+      await client.query(`
+        INSERT INTO station VALUES
+          ('UT', '8400621', 'Utrecht C.', 'Utrecht Centraal', 'Utrecht Centraal', 'NL', 'megastation', ST_SetSRID(ST_MakePoint(5.11, 52.09), 4326)),
+          ('ASD', '8400058', 'Amsterdam C.', 'Amsterdam Centraal', 'Amsterdam Centraal', 'NL', 'megastation', ST_SetSRID(ST_MakePoint(4.90, 52.38), 4326)),
+          ('RTD', '8400530', 'Rotterdam C.', 'Rotterdam Centraal', 'Rotterdam Centraal', 'NL', 'megastation', ST_SetSRID(ST_MakePoint(4.47, 51.92), 4326));
+        INSERT INTO operator VALUES ('NS', 'Nederlandse Spoorwegen', 'agency-ns'), ('ARR', 'Arriva', 'agency-arr');
+        INSERT INTO gtfs_trip VALUES ('trip-1', 3512, 'agency-ns', '2026-11-15'), ('trip-2', 3514, 'agency-ns', '2026-11-15'), ('trip-3', 7001, 'agency-arr', '2026-12-15');
+
+        CREATE TABLE observation_2026_11 PARTITION OF observation FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+        CREATE TABLE observation_2026_12 PARTITION OF observation FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+        INSERT INTO observation (operating_day, train_number, station_code, gtfs_trip_id, stop_cancelled, trip_cancelled, feed_timestamp, first_seen_at, last_seen_at)
+          SELECT d, 3512, s, 'trip-1', false, false, now(), now(), now()
+          FROM (VALUES ('2026-11-10'::date), ('2026-11-20'::date)) days(d), (VALUES ('UT'), ('ASD')) stations(s);
+        INSERT INTO observation (operating_day, train_number, station_code, gtfs_trip_id, stop_cancelled, trip_cancelled, feed_timestamp, first_seen_at, last_seen_at)
+          SELECT '2026-12-15', 3514, s, 'trip-2', false, false, now(), now(), now() FROM (VALUES ('UT'), ('ASD'), ('RTD')) stations(s);
+
+        INSERT INTO live_unmapped VALUES ('2026-12-15', 'trip', 'gtfs-x', 3, now(), now()), ('2026-12-15', 'stop', 'gtfs-y', 1, now(), now());
+        INSERT INTO ingestion_run (kind, source_url, source_version, status)
+          VALUES ('stations', 'https://example.invalid/stations', 'v1', 'succeeded'), ('gtfs_static', 'https://example.invalid/gtfs', 'v1', 'succeeded');
+        INSERT INTO ingestion_run_chunk SELECT run_id, g, 10, 10, now() FROM ingestion_run, generate_series(0, 1) g;
+
+        -- Stand-ins for tables later milestones add: the archive, the rollups, the disruptions, and a table the
+        -- exclusion list has never heard of.
+        CREATE TABLE archive_test (day date NOT NULL, v integer) PARTITION BY RANGE (day);
+        CREATE TABLE shard_2026_11 PARTITION OF archive_test FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+        CREATE TABLE shard_2026_12 PARTITION OF archive_test FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+        INSERT INTO archive_test VALUES ('2026-11-05', 1), ('2026-11-06', 2), ('2026-12-05', 3);
+        CREATE TABLE stats_test (k integer, v integer);
+        INSERT INTO stats_test VALUES (1, 1), (2, 2);
+        CREATE TABLE disruption_test (id integer, note text);
+        INSERT INTO disruption_test VALUES (1, 'a'), (2, 'b');
+        CREATE TABLE later_test (id integer);
+        INSERT INTO later_test VALUES (1), (2);
+      `);
+    });
+  }
+
+  // A copy of what the host gets: the scripts and a fake .env. `extraEnv` lines go into that file.
+  function hostDirectory(extraEnv: string[] = []): string {
+    const directory = mkdtempSync(path.join(tmpdir(), 'tripsight-backup-'));
+    workDirectories.push(directory);
+    for (const script of ['backup.sh', 'restore-check.sh']) copyFileSync(path.join(deployDirectory, script), path.join(directory, script));
+    const env = [
+      'BACKUP_REMOTE=/backups/remote',
+      'RCLONE_CONFIG_B2_TYPE=b2',
+      'RCLONE_CONFIG_B2_ACCOUNT=fake-application-key-id',
+      'RCLONE_CONFIG_B2_KEY=fake-application-key',
+      ...extraEnv,
+    ];
+    writeFileSync(path.join(directory, '.env'), `${env.join('\n')}\n`);
+    return directory;
+  }
+
+  function script(directory: string, name: string, args: string[] = [], env: NodeJS.ProcessEnv = {}): Run {
+    return run(
+      spawnSync('bash', [path.join(directory, name), ...args], {
+        cwd: directory,
+        encoding: 'utf8',
+        env: { ...process.env, POSTGRES_CONTAINER: container.getId(), ...env },
+        timeout: 50_000,
+      }),
+    );
+  }
+
+  const remoteDirectory = (directory: string): string => path.join(directory, 'backups', 'remote');
+  const remoteDumps = (directory: string): string[] =>
+    existsSync(remoteDirectory(directory)) ? readdirSync(remoteDirectory(directory)).filter((f) => f.endsWith('.dump')) : [];
+  // What backup.sh leaves next to the remote folder: nothing, because the local dump is removed when it ends.
+  const localLeftovers = (directory: string): string[] =>
+    readdirSync(path.join(directory, 'backups')).filter((f) => f !== 'remote');
+
+  function parseChecks(output: string): Map<string, { dump: number; restore: number; verdict: string }> {
+    const checks = new Map<string, { dump: number; restore: number; verdict: string }>();
+    for (const line of output.split('\n')) {
+      const match = /^(\S+)\s+dump=(\d+)\s+restore=(\d+)\s+(ok|MISMATCH)$/.exec(line.trim());
+      const [, table, dump, restore, verdict] = match ?? [];
+      if (table !== undefined && dump !== undefined && restore !== undefined && verdict !== undefined) {
+        checks.set(table, { dump: Number(dump), restore: Number(restore), verdict });
+      }
+    }
+    return checks;
+  }
+
+  async function sourceCount(table: string): Promise<number> {
+    return withClient(container.getDatabase(), async (client) => {
+      const result = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM ONLY ${table}`);
+      return Number(result.rows[0]?.n);
+    });
+  }
+
+  async function databases(): Promise<string[]> {
+    return withClient('postgres', async (client) => {
+      const result = await client.query<{ datname: string }>('SELECT datname FROM pg_database');
+      return result.rows.map((row) => row.datname);
+    });
+  }
+
+  describe('a dump of the seeded database, restored into the scratch database', () => {
+    let host: string;
+    let backup: Run;
+    let check: Run;
+    let checks: ReturnType<typeof parseChecks>;
+
+    beforeAll(() => {
+      host = hostDirectory();
+      backup = script(host, 'backup.sh');
+      const [dump] = remoteDumps(host);
+      check = script(host, 'restore-check.sh', [path.join(remoteDirectory(host), dump ?? 'missing.dump')]);
+      checks = parseChecks(check.output);
+    }, 120_000);
+
+    it('uploads one dump and leaves no local copy behind', () => {
+      expect({ status: backup.status, dumps: remoteDumps(host).length, leftovers: localLeftovers(host) }).toEqual({
+        status: 0,
+        dumps: 1,
+        leftovers: [],
+      });
+    });
+
+    it('restores the data of every table outside archive_* and stats_*', async () => {
+      expect(check.status).toBe(0);
+      for (const [table, rows] of Object.entries(seeded)) {
+        expect(await sourceCount(table)).toBe(rows);
+        expect(checks.get(table)).toEqual({ dump: rows, restore: rows, verdict: 'ok' });
+      }
+      for (const table of ['public.data_quality_rule', 'public.kysely_migration']) {
+        const rows = await sourceCount(table);
+        expect(rows).toBeGreaterThan(0);
+        expect(checks.get(table)).toEqual({ dump: rows, restore: rows, verdict: 'ok' });
+      }
+    });
+
+    it('creates archive_* and stats_* in the restore without their rows', async () => {
+      for (const table of ['public.shard_2026_11', 'public.shard_2026_12', 'public.stats_test']) {
+        expect(await sourceCount(table)).toBeGreaterThan(0);
+      }
+      for (const table of emptyInDump) {
+        // The parent is partitioned and holds no rows of its own; its listing is not required, its partitions' is.
+        if (table === 'public.archive_test') continue;
+        expect(checks.get(table)).toEqual({ dump: 0, restore: 0, verdict: 'ok' });
+      }
+    });
+
+    it('keeps the data of a table the exclusion list does not name', () => {
+      expect(checks.get('public.later_test')).toEqual({ dump: 2, restore: 2, verdict: 'ok' });
+    });
+
+    it('drops the scratch database', async () => {
+      expect(await databases()).not.toContain('tripsight_restore_check');
+    });
+  });
+
+  describe('restore-check.sh refuses any target but tripsight_restore_check', () => {
+    // A docker that records every call and fails: the script must stop before it makes one.
+    let host: string;
+    let callLog: string;
+    let fakeBin: string;
+
+    beforeAll(() => {
+      host = hostDirectory();
+      fakeBin = path.join(host, 'fake-bin');
+      callLog = path.join(host, 'docker-calls.log');
+      mkdirSync(fakeBin);
+      writeFileSync(path.join(fakeBin, 'docker'), `#!/bin/sh\necho "$@" >> "${callLog}"\nexit 1\n`, { mode: 0o755 });
+      writeFileSync(path.join(host, 'some.dump'), 'not a real dump');
+    });
+
+    it.each(['test', 'tripsight', 'postgres', 'tripsight_restore_check_2'])('refuses target %s before it runs docker', (target) => {
+      const result = script(host, 'restore-check.sh', [path.join(host, 'some.dump'), target], {
+        PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+      });
+
+      expect(result.status).not.toBe(0);
+      expect(result.output).toContain('refusing');
+      expect(existsSync(callLog)).toBe(false);
+    });
+  });
+
+  describe('a restore that lost rows', () => {
+    let host: string;
+
+    beforeAll(() => {
+      host = hostDirectory();
+      expect(script(host, 'backup.sh').status).toBe(0);
+    }, 60_000);
+
+    // Fault injection inside the database that restores: a new database copies template1, and this event trigger
+    // removes a row from `station` after the dump's data was loaded, when pg_restore adds the constraints.
+    async function loseRows(enabled: boolean): Promise<void> {
+      await withClient('template1', async (client) => {
+        await client.query('DROP EVENT TRIGGER IF EXISTS lose_rows');
+        await client.query('DROP FUNCTION IF EXISTS lose_a_row()');
+        if (!enabled) return;
+        await client.query(`
+          CREATE FUNCTION lose_a_row() RETURNS event_trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF to_regclass('public.station') IS NOT NULL THEN
+              DELETE FROM public.station WHERE ctid = (SELECT ctid FROM public.station LIMIT 1);
+            END IF;
+          END $$;
+          CREATE EVENT TRIGGER lose_rows ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION lose_a_row();
+        `);
+      });
+    }
+
+    it('fails when the restore holds fewer rows than the dump', async () => {
+      await loseRows(true);
+      let result: Run;
+      try {
+        const [dump] = remoteDumps(host);
+        result = script(host, 'restore-check.sh', [path.join(remoteDirectory(host), dump ?? 'missing.dump')]);
+      } finally {
+        await loseRows(false);
+      }
+
+      expect(result.status).not.toBe(0);
+      expect(parseChecks(result.output).get('public.station')?.verdict).toBe('MISMATCH');
+      expect(await databases()).not.toContain('tripsight_restore_check');
+    }, 60_000);
+  });
+
+  describe('upload and retention', () => {
+    // File times are set by the test: rclone's --min-age reads them.
+    function seedRemote(host: string, files: Record<string, number>): void {
+      mkdirSync(remoteDirectory(host), { recursive: true });
+      for (const [name, ageInDays] of Object.entries(files)) {
+        const file = path.join(remoteDirectory(host), name);
+        writeFileSync(file, 'an earlier copy');
+        const when = new Date(Date.now() - ageInDays * DAY_MS);
+        utimesSync(file, when, when);
+      }
+    }
+
+    it('deletes copies older than 14 days and keeps the rest', () => {
+      const host = hostDirectory();
+      seedRemote(host, {
+        'tripsight-20260101T023000Z.dump': 15,
+        'tripsight-20260102T023000Z.dump': 13,
+        'notes.txt': 15,
+      });
+
+      const result = script(host, 'backup.sh');
+
+      const remaining = readdirSync(remoteDirectory(host));
+      expect(result.status).toBe(0);
+      // The 13-day copy, the file that is not a dump, and the copy this run uploaded.
+      expect(remaining).toContain('tripsight-20260102T023000Z.dump');
+      expect(remaining).toContain('notes.txt');
+      expect(remaining).not.toContain('tripsight-20260101T023000Z.dump');
+      expect(remoteDumps(host)).toHaveLength(2);
+      expect(localLeftovers(host)).toEqual([]);
+    }, 60_000);
+
+    it('a failed upload exits non-zero and deletes no copy', () => {
+      // rclone really starts the transfer and refuses it at 1 byte, so the failure is the tool's own.
+      const host = hostDirectory(['RCLONE_MAX_TRANSFER=1']);
+      seedRemote(host, { 'tripsight-20260101T023000Z.dump': 15 });
+
+      const result = script(host, 'backup.sh');
+
+      expect(result.status).not.toBe(0);
+      expect(remoteDumps(host)).toEqual(['tripsight-20260101T023000Z.dump']);
+      expect(localLeftovers(host)).toEqual([]);
+    }, 60_000);
+  });
+});

@@ -191,6 +191,33 @@ An approval covers only the items it names.
 - **The migration rule.** Migrations are forward only. A rollback changes the images and never the schema, so every migration must keep working with the release before it: add a column or table first, and remove the old one a release later. Kysely refuses to run a worker image that lacks a migration the database already holds, so a rollback never runs migrations.
 - `deploy/check-deploy.sh` proves this on the development machine, against a throwaway `registry:2` on `127.0.0.1:5050`, in the Compose project `tripsight-deploy-check` (never `tripsight-prod`; it needs ports 80, 443 and 5050 free). It builds tag A from the repository, tag B with one more migration and tag C with a migration that throws, then plays: deploy A, deploy B, deploy B again, roll back, deploy a tag that does not exist, deploy C (with `postgres` and `redis` changed in the copy of `compose.yml`), and wrong arguments. For each it prints the tag before and after, whether the containers changed, the rows of `kysely_migration`, `deploy/.env` and the health check, and it exits 1 if any check fails. It removes its containers, volumes, registry (with its volume) and image tags when it ends.
 
+**Backup and restore.** `deploy/backup.sh` and `deploy/restore-check.sh` run on the host, in `deploy/`, against the stack's `postgres`. They need `deploy/.env` to hold the variables below (fake examples in `deploy/.env.example`); only the `RCLONE_*` lines reach the rclone container, so `POSTGRES_PASSWORD` does not.
+
+| Variable | Meaning |
+|---|---|
+| `BACKUP_REMOTE` | `<rclone remote>:<bucket>`; `b2:` is the remote that the `RCLONE_CONFIG_B2_*` lines define |
+| `RCLONE_CONFIG_B2_TYPE`, `RCLONE_CONFIG_B2_ACCOUNT`, `RCLONE_CONFIG_B2_KEY` | The Backblaze B2 remote and an application key limited to the one bucket. The key lives only in the host's `.env` |
+| `RCLONE_B2_HARD_DELETE` | `true`: a deleted copy is deleted for real, not hidden as an old version that still counts against the free 10 GB |
+
+- `./backup.sh` runs three steps and stops at the first that fails: (1) `pg_dump -Fc` inside the `postgres` container, with the whole schema and the data of every table except `archive_*` and `stats_*` (`--exclude-table-data-and-children`: a partition is a table of its own, so the option must name the children too); a table added later is dumped with its data unless it matches one of the two patterns; (2) `rclone copyto` of `tripsight-<UTC time>.dump` to `BACKUP_REMOTE`, with the rclone image pinned by digest at the top of the script; (3) `rclone delete --min-age 14d` of the dumps there, which only a successful upload reaches, so a failing night never costs an older copy. The local copy is removed when the script ends, whatever the outcome.
+- **Schedule.** Cron at 02:30 UTC. Cron on Ubuntu has no time-zone setting for one entry, so check first that the host runs UTC: `timedatectl show -p Timezone --value` must print `Etc/UTC` or `UTC`. As the user that runs Docker, `crontab -e`:
+  ```
+  30 2 * * * cd /home/<user>/deploy && ./backup.sh 2>&1 | logger -t tripsight-backup
+  ```
+  The result is in `journalctl -t tripsight-backup`. Nothing alerts on a failed night until the observability milestone (M2).
+- **Restore check.** `./restore-check.sh <dump>` restores the dump into `tripsight_restore_check` on the same server, compares the row count of every table with what the dump itself holds (one line per table, `ok` or `MISMATCH`), and drops the scratch database, also when it fails. The dump's own data is the reference, because the real database keeps changing once the live capture writes to it. The script refuses any other database name before it runs a single command (the second argument exists only so that this can be shown), and it never connects to the real database. It exits 1 on any mismatch. `archive_*` and `stats_*` appear with `dump=0 restore=0`: they exist in the restore without rows.
+- To check the newest copy on the remote, as the user that runs Docker, in `deploy/`:
+  ```
+  RCLONE_IMAGE="$(sed -n "s/^rclone_image='\(.*\)'/\1/p" backup.sh)"
+  REMOTE="$(sed -n 's/^BACKUP_REMOTE=//p' .env)"
+  rc() { docker run --rm --user "$(id -u):$(id -g)" --env-file <(grep '^RCLONE_' .env) -v "$PWD/backups:/backups" "$RCLONE_IMAGE" "$@"; }
+  mkdir -p backups && rc lsf "$REMOTE"
+  rc copyto "$REMOTE/<name from the list>" "/backups/<name>"
+  ./restore-check.sh "backups/<name>" && rm "backups/<name>"
+  ```
+- **Restoring for real** (after a loss of data or of the host) deletes whatever is in the target database, so it needs the project owner's approval each time. On a host with the stack's `postgres` up and an empty `tripsight` database (before the first migration): `docker compose up -d --wait postgres`, then `docker exec -i "$(docker compose ps -q postgres)" sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error --no-owner' < backups/<name>`, then `./deploy.sh <tag>`. The dump carries `kysely_migration`, so the migrations that ran are not run again. After a restore `archive_*` and `stats_*` are empty although the archive runs are still `succeeded`. Reloading the archive after a loss of the host (the file cache is lost with it) is decided in M3, before the backfill; this guide describes no archive reload step. A move to another host does not use this dump (System Design §8).
+- The tests are `packages/db/src/backup.int-spec.ts`, on a PostGIS container, with a local folder as the rclone remote. No test calls B2.
+
 **First deploy on a new host** (the first production deploy). Every step runs on the host or changes a resource outside this repository, so each one needs the project owner's approval before it runs.
 1. Key-only SSH: copy the public key, then put these three lines in `/etc/ssh/sshd_config.d/00-keys-only.conf`: `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin prohibit-password`. The `00-` prefix matters: sshd takes the first value it reads, in file name order, so an image file such as `50-cloud-init.conf` that allows passwords would otherwise win. Run `sudo sshd -t && sudo systemctl reload ssh`, then `sudo sshd -T | grep -Ei 'passwordauthentication|kbdinteractiveauthentication|permitrootlogin'`, which must show `no`, `no` and `prohibit-password`. Keep the first session open until a second one logs in with the key.
 2. Firewall: `sudo ufw default deny incoming`, `sudo ufw allow 22/tcp`, `sudo ufw allow 80/tcp`, `sudo ufw allow 443/tcp`, `sudo ufw enable`. Docker's published ports bypass it, so the stack publishes only 80 and 443 (System Design §8).
@@ -210,6 +237,7 @@ An approval covers only the items it names.
 7. The DNS `A` record of `API_DOMAIN` points at the host, and Caddy can get its certificate only once it does.
 8. `./deploy.sh <full commit SHA>`, from `deploy/`.
 9. From the development machine, scan all TCP ports of the host with `nmap` (a pinned image, chosen in that task): only 22, 80 and 443 may be open. Then try a password login, `ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password <user>@<host>`, which must end in `Permission denied (publickey)`. Then check `https://<domain>/health` answers 200 and `/metrics` does not.
+10. Backups: set `BACKUP_REMOTE` and the `RCLONE_CONFIG_B2_*` lines in the host's `.env` (the bucket and its key are the owner's). Run `./backup.sh` once by hand, then the restore check on that copy (the block above), and only then add the cron entry.
 
 **Testing rules:**
 - Database guarantees are proven against real PostgreSQL + PostGIS through Testcontainers. Never mock them, and never use SQLite. These guarantees are: idempotent loads, resumable chunks, the conditional live upsert, partition routing and constraints.
