@@ -23,8 +23,7 @@ import { INIT_DIRECTORY, POSTGIS_IMAGE } from './testing/postgis-container';
 // remote (production: B2). Nothing here calls the network.
 const deployDirectory = path.resolve(__dirname, '../../../deploy');
 const DAY_MS = 24 * 60 * 60 * 1000;
-// The container restore-check.sh starts, and the file the tampered dump below tries to create.
-const RESTORE_CONTAINER = 'tripsight-restore-check';
+// The file the tampered dump below tries to create.
 const PAYLOAD_MARKER = '/tmp/restore-payload';
 
 // Tables whose data must be in the dump, with the rows seeded below.
@@ -201,8 +200,54 @@ describe('backup.sh and restore-check.sh', () => {
     });
   }
 
-  const restoreContainers = (): string =>
-    execFileSync('docker', ['ps', '-a', '-q', '--filter', `name=^${RESTORE_CONTAINER}$`], { encoding: 'utf8' }).trim();
+  // The containers a run of restore-check.sh started from `directory`: the script labels each with its directory.
+  const restoreContainers = (directory: string): string =>
+    execFileSync('docker', ['ps', '-a', '-q', '--filter', `label=tripsight.restore-check.dir=${directory}`], { encoding: 'utf8' }).trim();
+  const containerNamed = (name: string): string =>
+    execFileSync('docker', ['ps', '-a', '-q', '--filter', `name=^${name}$`], { encoding: 'utf8' }).trim();
+
+  interface Inspected {
+    HostConfig: {
+      NetworkMode: string;
+      PidsLimit: number;
+      Memory: number;
+      MemorySwap: number;
+      NanoCpus: number;
+      LogConfig: { Config: Record<string, string> };
+      Tmpfs: Record<string, string>;
+    };
+    Mounts: { Type: string; Name?: string; Destination: string }[];
+    Config: { Env: string[]; Labels: Record<string, string> };
+  }
+
+  // A docker that runs the real one, writes every call to a log, and after `docker run` writes what `docker inspect`
+  // says about the container that call started.
+  function recordingDocker(directory: string): { path: string; calls: () => string[]; inspected: () => Inspected } {
+    const bin = path.join(directory, 'recording-bin');
+    const callLog = path.join(directory, 'calls.log');
+    const inspectFile = path.join(directory, 'inspect.json');
+    const real = execFileSync('which', ['docker'], { encoding: 'utf8' }).trim();
+    mkdirSync(bin, { recursive: true });
+    const wrapper = [
+      '#!/bin/sh',
+      `real="${real}"`,
+      `echo "$@" >> "${callLog}"`,
+      '"$real" "$@"',
+      'status=$?',
+      'if [ "$1" = run ] && [ $status -eq 0 ]; then',
+      '  prev=""; name=""',
+      '  for a in "$@"; do [ "$prev" = --name ] && name="$a"; prev="$a"; done',
+      `  "$real" inspect "$name" > "${inspectFile}"`,
+      'fi',
+      'exit $status',
+    ].join('\n');
+    writeFileSync(path.join(bin, 'docker'), `${wrapper}\n`, { mode: 0o755 });
+    return {
+      path: `${bin}:${process.env.PATH ?? ''}`,
+      calls: () => (existsSync(callLog) ? readFileSync(callLog, 'utf8').split('\n').filter((l) => l !== '') : []),
+      inspected: () => (JSON.parse(readFileSync(inspectFile, 'utf8')) as [Inspected])[0],
+    };
+  }
 
   // A custom-format dump of one database of the test container, written to `file`.
   function dumpTo(file: string, database: string, extraArguments: string[] = []): void {
@@ -266,7 +311,7 @@ describe('backup.sh and restore-check.sh', () => {
     });
 
     it('removes the throwaway server and creates no database on the stack server', async () => {
-      expect(restoreContainers()).toBe('');
+      expect(restoreContainers(host)).toBe('');
       expect(await databases()).not.toContain('tripsight_restore_check');
     });
   });
@@ -318,7 +363,7 @@ describe('backup.sh and restore-check.sh', () => {
 
       expect(result.status).not.toBe(0);
       expect(parseChecks(result.output).get('public.station')).toEqual({ dump: 3, restore: 2, verdict: 'MISMATCH' });
-      expect(restoreContainers()).toBe('');
+      expect(restoreContainers(host)).toBe('');
     }, 90_000);
 
     it('fails for a dump that holds no rows while the database does', () => {
@@ -329,8 +374,86 @@ describe('backup.sh and restore-check.sh', () => {
 
       expect(result.status).not.toBe(0);
       expect(result.output).toContain('incomplete');
-      expect(restoreContainers()).toBe('');
+      expect(restoreContainers(host)).toBe('');
     }, 90_000);
+  });
+
+  describe('the throwaway server', () => {
+    let host: string;
+    let dump: string;
+
+    beforeAll(() => {
+      host = hostDirectory();
+      expect(script(host, 'backup.sh').status).toBe(0);
+      dump = path.join(remoteDirectory(host), remoteDumps(host)[0] ?? 'missing.dump');
+    }, 60_000);
+
+    it('has no network, limited resources and no mount of the stack, and the stack server is only read', () => {
+      const docker = recordingDocker(host);
+
+      const result = script(host, 'restore-check.sh', [dump], { PATH: docker.path });
+
+      const server = docker.inspected();
+      expect(result.status).toBe(0);
+      expect(server.HostConfig.NetworkMode).toBe('none');
+      expect(server.HostConfig.PidsLimit).toBe(256);
+      expect(server.HostConfig.Memory).toBe(2 * 1024 ** 3);
+      expect(server.HostConfig.MemorySwap).toBe(2 * 1024 ** 3);
+      expect(server.HostConfig.NanoCpus).toBe(1_000_000_000);
+      expect(server.HostConfig.LogConfig.Config['max-size']).toBe('10m');
+      expect(Object.keys(server.HostConfig.Tmpfs)).toEqual(['/docker-entrypoint-initdb.d']);
+      // Only the image's own anonymous data volume: nothing of the host or of the stack is mounted.
+      expect(server.Mounts.map((m) => [m.Type, m.Destination])).toEqual([['volume', '/var/lib/postgresql/data']]);
+      expect(server.Config.Env.filter((e) => e.startsWith('POSTGRES_PASSWORD'))).toEqual([]);
+      // The label that restoreContainers() searches by: without this assert that search would find nothing, always.
+      expect(server.Config.Labels['tripsight.restore-check.dir']).toBe(host);
+      // The stack's server gets an inspect of its image and one read-only query, and nothing else.
+      const stackCalls = docker.calls().filter((call) => call.includes(container.getId()));
+      expect(stackCalls).toHaveLength(2);
+      expect(stackCalls[0]).toMatch(/^inspect /);
+      expect(stackCalls[1]).toContain('exec -i -e PGOPTIONS=-c default_transaction_read_only=on');
+    }, 90_000);
+
+    it('removes the container and its data volume, also when the restore fails', () => {
+      const docker = recordingDocker(host);
+      const volumeOf = (): string => docker.inspected().Mounts[0]?.Name ?? '';
+      const volumeExists = (name: string): boolean => spawnSync('docker', ['volume', 'inspect', name]).status === 0;
+      const garbage = path.join(host, 'garbage.dump');
+      writeFileSync(garbage, 'not a dump');
+
+      const failed = script(host, 'restore-check.sh', [garbage], { PATH: docker.path });
+      const failedVolume = volumeOf();
+
+      expect(failed.status).not.toBe(0);
+      expect(failedVolume).not.toBe('');
+      expect(volumeExists(failedVolume)).toBe(false);
+      expect(restoreContainers(host)).toBe('');
+
+      expect(script(host, 'restore-check.sh', [dump], { PATH: docker.path }).status).toBe(0);
+      expect(volumeExists(volumeOf())).toBe(false);
+      expect(restoreContainers(host)).toBe('');
+    }, 120_000);
+
+    it('removes a container of a killed run, and keeps one whose run is alive', () => {
+      const image = execFileSync('docker', ['inspect', '--format', '{{.Config.Image}}', container.getId()], { encoding: 'utf8' }).trim();
+      const deadProcess = spawnSync('true').pid;
+      const leftover = (name: string, owner: number): void => {
+        execFileSync('docker', [
+          'run', '-d', '--name', name, '--label', 'tripsight.restore-check=1', '--label', `tripsight.restore-check.pid=${String(owner)}`,
+          '--entrypoint', 'sleep', image, '300',
+        ], { stdio: 'ignore' });
+      };
+      leftover('tripsight-restore-check-killed', deadProcess);
+      leftover('tripsight-restore-check-alive', process.pid);
+      try {
+        expect(script(host, 'restore-check.sh', [dump]).status).toBe(0);
+
+        expect(containerNamed('tripsight-restore-check-killed')).toBe('');
+        expect(containerNamed('tripsight-restore-check-alive')).not.toBe('');
+      } finally {
+        spawnSync('docker', ['rm', '-fv', 'tripsight-restore-check-killed', 'tripsight-restore-check-alive'], { stdio: 'ignore' });
+      }
+    }, 120_000);
   });
 
   describe('a dump that carries SQL aimed at the server it runs on', () => {
@@ -434,6 +557,26 @@ describe('backup.sh and restore-check.sh', () => {
 
       expect(result.status).not.toBe(0);
       expect(remoteDumps(host)).toEqual(['tripsight-20260101T023000Z.dump']);
+      expect(localLeftovers(host)).toEqual([]);
+    }, 60_000);
+
+    it('a pg_dump that dies uploads nothing and deletes nothing', () => {
+      const host = hostDirectory();
+      seedRemote(host, { 'tripsight-20260101T023000Z.dump': 40, 'tripsight-20260102T023000Z.dump': 70 });
+      // pg_dump writes a few bytes and fails: a truncated dump is not empty, so only the exit status can stop the script.
+      const bin = path.join(host, 'dying-bin');
+      mkdirSync(bin);
+      const real = execFileSync('which', ['docker'], { encoding: 'utf8' }).trim();
+      writeFileSync(
+        path.join(bin, 'docker'),
+        `#!/bin/sh\ncase "$*" in *pg_dump*) printf 'a partial dump'; exit 1 ;; esac\nexec "${real}" "$@"\n`,
+        { mode: 0o755 },
+      );
+
+      const result = script(host, 'backup.sh', [], { PATH: `${bin}:${process.env.PATH ?? ''}` });
+
+      expect(result.status).not.toBe(0);
+      expect(remoteDumps(host).sort()).toEqual(['tripsight-20260101T023000Z.dump', 'tripsight-20260102T023000Z.dump']);
       expect(localLeftovers(host)).toEqual([]);
     }, 60_000);
 

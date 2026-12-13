@@ -4,15 +4,20 @@
 #
 # Restoring runs the SQL inside the dump as the server's superuser, and the dump comes from the backup bucket, so the
 # server it runs on must have nothing to lose: a container from the image of the stack's own postgres (same server
-# version), with no network, no volume and none of the stack's environment. The stack's postgres is only read, in a
-# read-only session, to see whether it holds data at all.
+# version), with no network, no bind mount and none of the stack's environment, and with limits on processes, memory,
+# CPU and log size so that a hostile dump cannot starve the stack. Its data directory is the image's own anonymous
+# volume on the host's disk, like the stack's pg-data: the restored data needs that much free space, the volume goes
+# with the container (docker rm -fv), and a run killed by SIGKILL leaves both until the next run removes them. The
+# stack's postgres is only read, in a read-only session, to see whether it holds data at all.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 # The only database name this script accepts. It is the database inside the throwaway container; the name is checked
 # before anything else runs, docker included, so that a mistyped target never gets as far as a command.
 allowed=tripsight_restore_check
-container_name=tripsight-restore-check
+# Unique per run, so that two runs never remove each other's container. The labels find it again: by owner for the
+# cleanup of a killed run, by directory so that a caller can tell its own run's container from another's.
+container_name="tripsight-restore-check-$$"
 restore_user=restore_check
 
 fail() { echo "FAIL  $*" >&2; exit 1; }
@@ -32,11 +37,18 @@ remove_container() { docker rm -fv "$container_name" >/dev/null 2>&1 || true; }
 cleanup() { rm -rf "$work"; remove_container; }
 trap cleanup EXIT
 
-remove_container  # what an earlier run that was killed left behind
+# What an earlier run that was killed left behind: a container of this script whose owning process is gone. One whose
+# process is alive belongs to a run in progress and stays.
+while read -r id owner; do
+  [ -n "$id" ] || continue
+  kill -0 "$owner" 2>/dev/null || docker rm -fv "$id" >/dev/null 2>&1 || true
+done < <(docker ps -a --filter label=tripsight.restore-check=1 --format '{{.ID}} {{.Label "tripsight.restore-check.pid"}}')
 echo "==> start a throwaway server from $image"
 # Empty init directory, as in the stack: the image's own init scripts would install PostGIS before the dump does.
 # Trust authentication is safe here: there is no network to reach it from.
 docker run -d --name "$container_name" --network none --tmpfs /docker-entrypoint-initdb.d \
+  --pids-limit 256 --memory 2g --memory-swap 2g --cpus 1 --log-opt max-size=10m \
+  --label tripsight.restore-check=1 --label "tripsight.restore-check.pid=$$" --label "tripsight.restore-check.dir=$PWD" \
   -e POSTGRES_USER="$restore_user" -e POSTGRES_DB="$scratch" -e POSTGRES_HOST_AUTH_METHOD=trust "$image" >/dev/null
 ready=false
 # Over TCP on loopback: the init server that runs first listens on the socket only.
@@ -51,6 +63,8 @@ in_scratch() { docker exec -i "$container_name" "$@"; }
 # What the dump holds, from its own data: the number of lines of each COPY block. A block ends only at \. ; a data
 # line may itself start with "COPY ". pg_dump reads from one snapshot, so the dump is consistent in itself, which the
 # live database (written every 30 s once the capture runs) is not.
+# shortcut: a table name that contains "|" or " (" is not parsed correctly (a "|" makes its line compare as ok, a " ("
+# a false MISMATCH), and neither the schema nor the plan has one. Upgrade when a table with such a name is added.
 in_scratch pg_restore --data-only -f - < "$dump" | awk '
   inside && /^\\\.$/ { print table "|" rows; inside = 0; next }
   inside { rows++; next }
