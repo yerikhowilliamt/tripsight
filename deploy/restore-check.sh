@@ -1,52 +1,87 @@
 #!/usr/bin/env bash
-# Proves that a dump restores: restores it into a scratch database on the running postgres, compares the row count of
-# every table with the data the dump holds, and drops the scratch database. It never connects to, reads or
-# writes the real database. Run on the host, from deploy/.
+# Proves that a dump restores: restores it into a throwaway PostgreSQL container, compares the row count of every table
+# with the data the dump holds, and removes the container. Run on the host, from deploy/.
+#
+# Restoring runs the SQL inside the dump as the server's superuser, and the dump comes from the backup bucket, so the
+# server it runs on must have nothing to lose: a container from the image of the stack's own postgres (same server
+# version), with no network, no volume and none of the stack's environment. The stack's postgres is only read, in a
+# read-only session, to see whether it holds data at all.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The only database this script may create and drop. A restore or a drop aimed at any other name could destroy data,
-# so the name is checked before anything else runs, docker included.
+# The only database name this script accepts. It is the database inside the throwaway container; the name is checked
+# before anything else runs, docker included, so that a mistyped target never gets as far as a command.
 allowed=tripsight_restore_check
+container_name=tripsight-restore-check
+restore_user=restore_check
 
 fail() { echo "FAIL  $*" >&2; exit 1; }
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: restore-check.sh <dump> [scratch database: only $allowed]" >&2; exit 1; }
 dump="$1"
-scratch="${2:-$allowed}"
-[ "$scratch" = "$allowed" ] || fail "refusing to use database '$scratch': only $allowed may be created and dropped"
+# ${2-...}, not ${2:-...}: an empty second argument is a wrong name, not a missing one.
+scratch="${2-$allowed}"
+[ "$scratch" = "$allowed" ] || fail "refusing to use database '$scratch': only $allowed is accepted"
 [ -f "$dump" ] || fail "no such dump: $dump"
 
-container="${POSTGRES_CONTAINER:-$(docker compose ps -q postgres)}"
-[ -n "$container" ] || fail "the postgres container is not running"
-
-# $POSTGRES_USER is the container's own; the connection is the container's local socket.
-psql_in() { docker exec -i "$container" sh -c 'exec psql -U "$POSTGRES_USER" -d "$1" -v ON_ERROR_STOP=1 -tA -f -' sh "$@"; }
-drop_scratch() { echo "DROP DATABASE IF EXISTS $allowed WITH (FORCE)" | psql_in postgres >/dev/null; }
+stack_postgres="${POSTGRES_CONTAINER:-$(docker compose ps -q postgres)}"
+[ -n "$stack_postgres" ] || fail "the postgres container is not running"
+image="$(docker inspect --format '{{.Config.Image}}' "$stack_postgres")"
 
 work="$(mktemp -d)"
-cleanup() {
-  rm -rf "$work"
-  drop_scratch || echo "WARN  could not drop $allowed: drop it by hand" >&2
-}
+remove_container() { docker rm -fv "$container_name" >/dev/null 2>&1 || true; }
+cleanup() { rm -rf "$work"; remove_container; }
 trap cleanup EXIT
 
-drop_scratch  # what an earlier run that was killed left behind
-echo "CREATE DATABASE $allowed" | psql_in postgres >/dev/null
+remove_container  # what an earlier run that was killed left behind
+echo "==> start a throwaway server from $image"
+# Empty init directory, as in the stack: the image's own init scripts would install PostGIS before the dump does.
+# Trust authentication is safe here: there is no network to reach it from.
+docker run -d --name "$container_name" --network none --tmpfs /docker-entrypoint-initdb.d \
+  -e POSTGRES_USER="$restore_user" -e POSTGRES_DB="$scratch" -e POSTGRES_HOST_AUTH_METHOD=trust "$image" >/dev/null
+ready=false
+# Over TCP on loopback: the init server that runs first listens on the socket only.
+for _ in $(seq 60); do
+  if docker exec "$container_name" pg_isready -q -h 127.0.0.1 -U "$restore_user" -d "$scratch" 2>/dev/null; then ready=true; break; fi
+  sleep 1
+done
+$ready || fail "the throwaway server did not start"
 
-echo "==> restore $dump into $allowed"
-docker exec -i "$container" sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$1" --exit-on-error --no-owner' sh "$allowed" < "$dump"
+in_scratch() { docker exec -i "$container_name" "$@"; }
+
+# What the dump holds, from its own data: the number of lines of each COPY block. A block ends only at \. ; a data
+# line may itself start with "COPY ". pg_dump reads from one snapshot, so the dump is consistent in itself, which the
+# live database (written every 30 s once the capture runs) is not.
+in_scratch pg_restore --data-only -f - < "$dump" | awk '
+  inside && /^\\\.$/ { print table "|" rows; inside = 0; next }
+  inside { rows++; next }
+  /^COPY / { table = $0; sub(/^COPY /, "", table); sub(/ (\(.*\) )?FROM stdin;$/, "", table); rows = 0; inside = 1 }' > "$work/dump.counts"
+
+# A dump with no rows at all cannot be compared with anything, and it is what a schema-only dump looks like. Any real
+# dump holds the migration table, so no rows while the database has some means the dump lost its data. EXISTS stops at
+# the first row of each table, so this does not scan the large ones.
+total="$(awk -F'|' '{ sum += $2 } END { print sum + 0 }' "$work/dump.counts")"
+source_has_data="$(docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on' "$stack_postgres" \
+  sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -tA -f -' <<'SQL'
+SELECT coalesce(bool_or(
+  (xpath('/row/e/text()', query_to_xml(format('SELECT EXISTS (SELECT 1 FROM ONLY %I.%I) AS e', n.nspname, c.relname), false, true, '')))[1]::text = 'true'
+), false)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'r'
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')
+SQL
+)"
+if [ "$total" -eq 0 ] && [ "$source_has_data" = t ]; then
+  fail "the dump holds no rows, but the database does: it is incomplete"
+fi
+
+echo "==> restore $dump"
+in_scratch pg_restore -U "$restore_user" -d "$scratch" --exit-on-error --no-owner < "$dump"
 
 echo "==> compare row counts"
-# What the dump holds, from its own data: the number of lines of each COPY block. Not the source database, which keeps
-# changing once the live capture writes to it. pg_dump reads from one snapshot, so the dump is consistent in itself.
-docker exec -i "$container" pg_restore --data-only -f - < "$dump" | awk '
-  /^COPY / { table = $2; rows = 0; inside = 1; next }
-  inside && /^\\\.$/ { print table "|" rows; inside = 0; next }
-  inside { rows++ }' > "$work/dump.counts"
-
 # What the restore holds: every ordinary table that is not part of an extension (PostGIS owns spatial_ref_sys),
 # counted with ONLY so that a partitioned parent is not counted through its partitions.
-psql_in "$allowed" > "$work/restore.counts" <<'SQL'
+in_scratch psql -U "$restore_user" -d "$scratch" -v ON_ERROR_STOP=1 -tA -f - > "$work/restore.counts" <<'SQL'
 SELECT format('%I.%I', n.nspname, c.relname) || '|' ||
        (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM ONLY %I.%I', n.nspname, c.relname), false, true, '')))[1]::text
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

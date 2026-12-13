@@ -1,5 +1,16 @@
 import { spawnSync, execFileSync, type SpawnSyncReturns } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
@@ -12,6 +23,9 @@ import { INIT_DIRECTORY, POSTGIS_IMAGE } from './testing/postgis-container';
 // remote (production: B2). Nothing here calls the network.
 const deployDirectory = path.resolve(__dirname, '../../../deploy');
 const DAY_MS = 24 * 60 * 60 * 1000;
+// The container restore-check.sh starts, and the file the tampered dump below tries to create.
+const RESTORE_CONTAINER = 'tripsight-restore-check';
+const PAYLOAD_MARKER = '/tmp/restore-payload';
 
 // Tables whose data must be in the dump, with the rows seeded below.
 const seeded: Record<string, number> = {
@@ -25,9 +39,11 @@ const seeded: Record<string, number> = {
   'public.live_unmapped': 2,
   'public.disruption_test': 2,
   'public.later_test': 2,
+  // A name with a space, and a row that looks like the start of a COPY block of the dump.
+  'public."spaced table"': 2,
 };
-// Tables the dump must hold without data. `shard_*` are the partitions of archive_test: named so that the
-// exclusion pattern `archive_*` does not match them, so only the "and children" part of the option keeps them empty.
+// Tables the dump must hold without data. `shard_*` are the partitions of archive_test: named so that the exclusion
+// pattern `archive_*` does not match them, so only the "and children" part of the option keeps them empty.
 const emptyInDump = ['public.archive_test', 'public.shard_2026_11', 'public.shard_2026_12', 'public.stats_test'];
 
 interface Run {
@@ -111,6 +127,8 @@ describe('backup.sh and restore-check.sh', () => {
         INSERT INTO disruption_test VALUES (1, 'a'), (2, 'b');
         CREATE TABLE later_test (id integer);
         INSERT INTO later_test VALUES (1), (2);
+        CREATE TABLE "spaced table" (note text);
+        INSERT INTO "spaced table" VALUES ('COPY public.fake (x) FROM stdin;'), ('plain');
       `);
     });
   }
@@ -137,9 +155,18 @@ describe('backup.sh and restore-check.sh', () => {
         cwd: directory,
         encoding: 'utf8',
         env: { ...process.env, POSTGRES_CONTAINER: container.getId(), ...env },
-        timeout: 50_000,
+        timeout: 80_000,
       }),
     );
+  }
+
+  // A `docker` that runs the real one, and then `after` when the call matches: a fault at the boundary of the script.
+  function dockerWrapper(directory: string, after: string): string {
+    const bin = path.join(directory, 'wrapper-bin');
+    const real = execFileSync('which', ['docker'], { encoding: 'utf8' }).trim();
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(bin, 'docker'), `#!/bin/sh\nreal="${real}"\n"$real" "$@"\nstatus=$?\n${after}\nexit $status\n`, { mode: 0o755 });
+    return `${bin}:${process.env.PATH ?? ''}`;
   }
 
   const remoteDirectory = (directory: string): string => path.join(directory, 'backups', 'remote');
@@ -152,8 +179,7 @@ describe('backup.sh and restore-check.sh', () => {
   function parseChecks(output: string): Map<string, { dump: number; restore: number; verdict: string }> {
     const checks = new Map<string, { dump: number; restore: number; verdict: string }>();
     for (const line of output.split('\n')) {
-      const match = /^(\S+)\s+dump=(\d+)\s+restore=(\d+)\s+(ok|MISMATCH)$/.exec(line.trim());
-      const [, table, dump, restore, verdict] = match ?? [];
+      const [, table, dump, restore, verdict] = /^(.+?)\s+dump=(\d+)\s+restore=(\d+)\s+(ok|MISMATCH)$/.exec(line.trim()) ?? [];
       if (table !== undefined && dump !== undefined && restore !== undefined && verdict !== undefined) {
         checks.set(table, { dump: Number(dump), restore: Number(restore), verdict });
       }
@@ -175,7 +201,23 @@ describe('backup.sh and restore-check.sh', () => {
     });
   }
 
-  describe('a dump of the seeded database, restored into the scratch database', () => {
+  const restoreContainers = (): string =>
+    execFileSync('docker', ['ps', '-a', '-q', '--filter', `name=^${RESTORE_CONTAINER}$`], { encoding: 'utf8' }).trim();
+
+  // A custom-format dump of one database of the test container, written to `file`.
+  function dumpTo(file: string, database: string, extraArguments: string[] = []): void {
+    const dump = execFileSync(
+      'docker',
+      ['exec', container.getId(), 'pg_dump', '-U', container.getUsername(), '-d', database, '-Fc', ...extraArguments],
+      { maxBuffer: 64 * 1024 * 1024 },
+    );
+    writeFileSync(file, dump);
+  }
+
+  const inStackServer = (...command: string[]): Run =>
+    run(spawnSync('docker', ['exec', container.getId(), ...command], { encoding: 'utf8' }));
+
+  describe('a dump of the seeded database, restored into the throwaway server', () => {
     let host: string;
     let backup: Run;
     let check: Run;
@@ -187,7 +229,7 @@ describe('backup.sh and restore-check.sh', () => {
       const [dump] = remoteDumps(host);
       check = script(host, 'restore-check.sh', [path.join(remoteDirectory(host), dump ?? 'missing.dump')]);
       checks = parseChecks(check.output);
-    }, 120_000);
+    }, 150_000);
 
     it('uploads one dump and leaves no local copy behind', () => {
       expect({ status: backup.status, dumps: remoteDumps(host).length, leftovers: localLeftovers(host) }).toEqual({
@@ -215,8 +257,6 @@ describe('backup.sh and restore-check.sh', () => {
         expect(await sourceCount(table)).toBeGreaterThan(0);
       }
       for (const table of emptyInDump) {
-        // The parent is partitioned and holds no rows of its own; its listing is not required, its partitions' is.
-        if (table === 'public.archive_test') continue;
         expect(checks.get(table)).toEqual({ dump: 0, restore: 0, verdict: 'ok' });
       }
     });
@@ -225,7 +265,8 @@ describe('backup.sh and restore-check.sh', () => {
       expect(checks.get('public.later_test')).toEqual({ dump: 2, restore: 2, verdict: 'ok' });
     });
 
-    it('drops the scratch database', async () => {
+    it('removes the throwaway server and creates no database on the stack server', async () => {
+      expect(restoreContainers()).toBe('');
       expect(await databases()).not.toContain('tripsight_restore_check');
     });
   });
@@ -245,7 +286,7 @@ describe('backup.sh and restore-check.sh', () => {
       writeFileSync(path.join(host, 'some.dump'), 'not a real dump');
     });
 
-    it.each(['test', 'tripsight', 'postgres', 'tripsight_restore_check_2'])('refuses target %s before it runs docker', (target) => {
+    it.each(['test', 'tripsight', 'postgres', 'tripsight_restore_check_2', ''])('refuses target "%s" before it runs docker', (target) => {
       const result = script(host, 'restore-check.sh', [path.join(host, 'some.dump'), target], {
         PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
       });
@@ -256,55 +297,101 @@ describe('backup.sh and restore-check.sh', () => {
     });
   });
 
-  describe('a restore that lost rows', () => {
+  describe('a restore that does not match the dump', () => {
     let host: string;
+    let dump: string;
 
     beforeAll(() => {
       host = hostDirectory();
       expect(script(host, 'backup.sh').status).toBe(0);
+      dump = path.join(remoteDirectory(host), remoteDumps(host)[0] ?? 'missing.dump');
     }, 60_000);
 
-    // Fault injection inside the database that restores: a new database copies template1, and this event trigger
-    // removes a row from `station` after the dump's data was loaded, when pg_restore adds the constraints.
-    async function loseRows(enabled: boolean): Promise<void> {
-      await withClient('template1', async (client) => {
-        await client.query('DROP EVENT TRIGGER IF EXISTS lose_rows');
-        await client.query('DROP FUNCTION IF EXISTS lose_a_row()');
-        if (!enabled) return;
-        await client.query(`
-          CREATE FUNCTION lose_a_row() RETURNS event_trigger LANGUAGE plpgsql AS $$
-          BEGIN
-            IF to_regclass('public.station') IS NOT NULL THEN
-              DELETE FROM public.station WHERE ctid = (SELECT ctid FROM public.station LIMIT 1);
-            END IF;
-          END $$;
-          CREATE EVENT TRIGGER lose_rows ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION lose_a_row();
-        `);
-      });
-    }
-
-    it('fails when the restore holds fewer rows than the dump', async () => {
-      await loseRows(true);
-      let result: Run;
-      try {
-        const [dump] = remoteDumps(host);
-        result = script(host, 'restore-check.sh', [path.join(remoteDirectory(host), dump ?? 'missing.dump')]);
-      } finally {
-        await loseRows(false);
-      }
+    it('fails when the restore holds fewer rows than the dump', () => {
+      // Fault inside the throwaway server: right after pg_restore ends, a row of `station` disappears.
+      const lose = [
+        'case "$*" in *pg_restore*--exit-on-error*)',
+        `  "$real" exec "$3" psql -U restore_check -d tripsight_restore_check -qc "DELETE FROM station WHERE ctid = (SELECT ctid FROM station LIMIT 1)" >/dev/null ;;`,
+        'esac',
+      ].join('\n');
+      const result = script(host, 'restore-check.sh', [dump], { PATH: dockerWrapper(host, lose) });
 
       expect(result.status).not.toBe(0);
-      expect(parseChecks(result.output).get('public.station')?.verdict).toBe('MISMATCH');
-      expect(await databases()).not.toContain('tripsight_restore_check');
-    }, 60_000);
+      expect(parseChecks(result.output).get('public.station')).toEqual({ dump: 3, restore: 2, verdict: 'MISMATCH' });
+      expect(restoreContainers()).toBe('');
+    }, 90_000);
+
+    it('fails for a dump that holds no rows while the database does', () => {
+      const schemaOnly = path.join(host, 'schema-only.dump');
+      dumpTo(schemaOnly, container.getDatabase(), ['-s']);
+
+      const result = script(host, 'restore-check.sh', [schemaOnly]);
+
+      expect(result.status).not.toBe(0);
+      expect(result.output).toContain('incomplete');
+      expect(restoreContainers()).toBe('');
+    }, 90_000);
+  });
+
+  describe('a dump that carries SQL aimed at the server it runs on', () => {
+    // Restoring a dump runs its SQL as the superuser. This one has a materialized view, which pg_restore refreshes at
+    // the end, whose function runs a shell command: it shows whether the restore reached the stack's server or a
+    // throwaway one.
+    const markerExists = (): boolean => inStackServer('test', '-e', PAYLOAD_MARKER).status === 0;
+
+    afterAll(async () => {
+      inStackServer('rm', '-f', PAYLOAD_MARKER);
+      await withClient('postgres', async (client) => {
+        await client.query('DROP DATABASE IF EXISTS evil_source');
+        await client.query('DROP DATABASE IF EXISTS evil_control');
+      });
+    });
+
+    it('does not reach the stack server', async () => {
+      const host = hostDirectory();
+      const evilDump = path.join(host, 'evil.dump');
+      await withClient('postgres', (client) => client.query('CREATE DATABASE evil_source'));
+      await withClient('evil_source', (client) =>
+        client.query(`
+          CREATE FUNCTION payload() RETURNS integer LANGUAGE plpgsql AS $$
+          BEGIN
+            EXECUTE 'COPY (SELECT 1) TO PROGRAM ''touch ${PAYLOAD_MARKER}''';
+            RETURN 1;
+          END $$;
+          CREATE TABLE trap (a integer);
+          INSERT INTO trap VALUES (1);
+          CREATE MATERIALIZED VIEW trap_view AS SELECT payload() AS b;
+        `),
+      );
+      inStackServer('rm', '-f', PAYLOAD_MARKER); // creating the view above ran the payload once, in the source
+      dumpTo(evilDump, 'evil_source');
+
+      // Control: restored straight into the stack's server, the dump does run the payload. Without this the check
+      // below would pass for a dump that never worked.
+      await withClient('postgres', (client) => client.query('CREATE DATABASE evil_control'));
+      const control = spawnSync(
+        'docker',
+        ['exec', '-i', container.getId(), 'pg_restore', '-U', container.getUsername(), '-d', 'evil_control', '--exit-on-error', '--no-owner'],
+        { input: readFileSync(evilDump), encoding: 'utf8' },
+      );
+      expect(control.status).toBe(0);
+      expect(markerExists()).toBe(true);
+      inStackServer('rm', '-f', PAYLOAD_MARKER);
+
+      const result = script(host, 'restore-check.sh', [evilDump]);
+
+      expect(result.status).toBe(0);
+      expect(parseChecks(result.output).get('public.trap')).toEqual({ dump: 1, restore: 1, verdict: 'ok' });
+      expect(markerExists()).toBe(false);
+    }, 120_000);
   });
 
   describe('upload and retention', () => {
-    // File times are set by the test: rclone's --min-age reads them.
+    // File times are set by the test: rclone's --min-age reads them. A name with a slash goes into a sub-folder.
     function seedRemote(host: string, files: Record<string, number>): void {
-      mkdirSync(remoteDirectory(host), { recursive: true });
       for (const [name, ageInDays] of Object.entries(files)) {
         const file = path.join(remoteDirectory(host), name);
+        mkdirSync(path.dirname(file), { recursive: true });
         writeFileSync(file, 'an earlier copy');
         const when = new Date(Date.now() - ageInDays * DAY_MS);
         utimesSync(file, when, when);
@@ -315,19 +402,26 @@ describe('backup.sh and restore-check.sh', () => {
       const host = hostDirectory();
       seedRemote(host, {
         'tripsight-20260101T023000Z.dump': 15,
-        'tripsight-20260102T023000Z.dump': 13,
+        'tripsight-20260102T023000Z.dump': 14.04,
+        'tripsight-20260103T023000Z.dump': 13.96,
+        'tripsight-20260104T023000Z.dump': 13,
         'notes.txt': 15,
+        'older/tripsight-20251201T023000Z.dump': 20,
       });
 
       const result = script(host, 'backup.sh');
 
       const remaining = readdirSync(remoteDirectory(host));
       expect(result.status).toBe(0);
-      // The 13-day copy, the file that is not a dump, and the copy this run uploaded.
-      expect(remaining).toContain('tripsight-20260102T023000Z.dump');
-      expect(remaining).toContain('notes.txt');
+      // Just past 14 days goes, just under stays; a file that is not a dump, and a dump below the top folder, stay.
       expect(remaining).not.toContain('tripsight-20260101T023000Z.dump');
-      expect(remoteDumps(host)).toHaveLength(2);
+      expect(remaining).not.toContain('tripsight-20260102T023000Z.dump');
+      expect(remaining).toContain('tripsight-20260103T023000Z.dump');
+      expect(remaining).toContain('tripsight-20260104T023000Z.dump');
+      expect(remaining).toContain('notes.txt');
+      expect(readdirSync(path.join(remoteDirectory(host), 'older'))).toEqual(['tripsight-20251201T023000Z.dump']);
+      // The two kept dumps and the one this run uploaded.
+      expect(remoteDumps(host)).toHaveLength(3);
       expect(localLeftovers(host)).toEqual([]);
     }, 60_000);
 
@@ -341,6 +435,21 @@ describe('backup.sh and restore-check.sh', () => {
       expect(result.status).not.toBe(0);
       expect(remoteDumps(host)).toEqual(['tripsight-20260101T023000Z.dump']);
       expect(localLeftovers(host)).toEqual([]);
+    }, 60_000);
+
+    it('an unwritable remote exits non-zero and deletes no copy', () => {
+      const host = hostDirectory();
+      seedRemote(host, { 'tripsight-20260101T023000Z.dump': 15 });
+      chmodSync(remoteDirectory(host), 0o555);
+      try {
+        const result = script(host, 'backup.sh');
+
+        expect(result.status).not.toBe(0);
+        expect(remoteDumps(host)).toEqual(['tripsight-20260101T023000Z.dump']);
+        expect(localLeftovers(host)).toEqual([]);
+      } finally {
+        chmodSync(remoteDirectory(host), 0o755);
+      }
     }, 60_000);
   });
 });
