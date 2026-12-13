@@ -39,6 +39,9 @@ trap cleanup EXIT
 
 # What an earlier run that was killed left behind: a container of this script whose owning process is gone. One whose
 # process is alive belongs to a run in progress and stays.
+# shortcut: kill -0 fails for a live process of another user, so a run by another user loses its container, and a pid
+# reused by another process hides a leftover or collides with its name once. Cron is the only caller on the host, so
+# there is one user; upgrade when a second user or a parallel caller runs this script.
 while read -r id owner; do
   [ -n "$id" ] || continue
   kill -0 "$owner" 2>/dev/null || docker rm -fv "$id" >/dev/null 2>&1 || true
@@ -47,7 +50,7 @@ echo "==> start a throwaway server from $image"
 # Empty init directory, as in the stack: the image's own init scripts would install PostGIS before the dump does.
 # Trust authentication is safe here: there is no network to reach it from.
 docker run -d --name "$container_name" --network none --tmpfs /docker-entrypoint-initdb.d \
-  --pids-limit 256 --memory 2g --memory-swap 2g --cpus 1 --log-opt max-size=10m \
+  --pids-limit 256 --memory 2g --memory-swap 2g --cpus 1 --log-driver json-file --log-opt max-size=10m \
   --label tripsight.restore-check=1 --label "tripsight.restore-check.pid=$$" --label "tripsight.restore-check.dir=$PWD" \
   -e POSTGRES_USER="$restore_user" -e POSTGRES_DB="$scratch" -e POSTGRES_HOST_AUTH_METHOD=trust "$image" >/dev/null
 ready=false

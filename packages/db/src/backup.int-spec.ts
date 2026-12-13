@@ -1,4 +1,4 @@
-import { spawnSync, execFileSync, type SpawnSyncReturns } from 'node:child_process';
+import { spawn, spawnSync, execFileSync, type SpawnSyncReturns } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -213,7 +213,7 @@ describe('backup.sh and restore-check.sh', () => {
       Memory: number;
       MemorySwap: number;
       NanoCpus: number;
-      LogConfig: { Config: Record<string, string> };
+      LogConfig: { Type: string; Config: Record<string, string> };
       Tmpfs: Record<string, string>;
     };
     Mounts: { Type: string; Name?: string; Destination: string }[];
@@ -400,6 +400,8 @@ describe('backup.sh and restore-check.sh', () => {
       expect(server.HostConfig.Memory).toBe(2 * 1024 ** 3);
       expect(server.HostConfig.MemorySwap).toBe(2 * 1024 ** 3);
       expect(server.HostConfig.NanoCpus).toBe(1_000_000_000);
+      // max-size only works with this driver: any other one makes docker refuse the run.
+      expect(server.HostConfig.LogConfig.Type).toBe('json-file');
       expect(server.HostConfig.LogConfig.Config['max-size']).toBe('10m');
       expect(Object.keys(server.HostConfig.Tmpfs)).toEqual(['/docker-entrypoint-initdb.d']);
       // Only the image's own anonymous data volume: nothing of the host or of the stack is mounted.
@@ -434,26 +436,63 @@ describe('backup.sh and restore-check.sh', () => {
       expect(restoreContainers(host)).toBe('');
     }, 120_000);
 
-    it('removes a container of a killed run, and keeps one whose run is alive', () => {
+    it('removes a container of a killed run with its data volume, and keeps one whose run is alive', () => {
       const image = execFileSync('docker', ['inspect', '--format', '{{.Config.Image}}', container.getId()], { encoding: 'utf8' }).trim();
       const deadProcess = spawnSync('true').pid;
+      // Unique names and this suite's own pid: a second suite on the same Docker must not collide with these.
+      const killed = `tripsight-restore-check-killed-${String(process.pid)}`;
+      const alive = `tripsight-restore-check-alive-${String(process.pid)}`;
+      // The anonymous volume is what a run killed by SIGKILL leaves on the host's disk.
       const leftover = (name: string, owner: number): void => {
         execFileSync('docker', [
-          'run', '-d', '--name', name, '--label', 'tripsight.restore-check=1', '--label', `tripsight.restore-check.pid=${String(owner)}`,
-          '--entrypoint', 'sleep', image, '300',
+          'run', '-d', '--name', name, '-v', '/leftover-data', '--label', 'tripsight.restore-check=1',
+          '--label', `tripsight.restore-check.pid=${String(owner)}`, '--entrypoint', 'sleep', image, '300',
         ], { stdio: 'ignore' });
       };
-      leftover('tripsight-restore-check-killed', deadProcess);
-      leftover('tripsight-restore-check-alive', process.pid);
+      // The image declares a data volume of its own, so pick the one mounted above: joining all names would match nothing.
+      const volumeOf = (name: string): string =>
+        execFileSync('docker', ['inspect', '--format', '{{range .Mounts}}{{if eq .Destination "/leftover-data"}}{{.Name}}{{end}}{{end}}', name], {
+          encoding: 'utf8',
+        }).trim();
+      const volumeExists = (name: string): boolean => spawnSync('docker', ['volume', 'inspect', name]).status === 0;
+      leftover(killed, deadProcess);
+      leftover(alive, process.pid);
+      const killedVolume = volumeOf(killed);
+      const aliveVolume = volumeOf(alive);
       try {
+        expect(killedVolume).not.toBe('');
         expect(script(host, 'restore-check.sh', [dump]).status).toBe(0);
 
-        expect(containerNamed('tripsight-restore-check-killed')).toBe('');
-        expect(containerNamed('tripsight-restore-check-alive')).not.toBe('');
+        expect(containerNamed(killed)).toBe('');
+        expect(volumeExists(killedVolume)).toBe(false);
+        expect(containerNamed(alive)).not.toBe('');
+        expect(volumeExists(aliveVolume)).toBe(true);
       } finally {
-        spawnSync('docker', ['rm', '-fv', 'tripsight-restore-check-killed', 'tripsight-restore-check-alive'], { stdio: 'ignore' });
+        spawnSync('docker', ['rm', '-fv', killed, alive], { stdio: 'ignore' });
       }
     }, 120_000);
+
+    it('lets two runs at the same time each keep their own container', async () => {
+      const other = hostDirectory();
+      const first = spawn('bash', [path.join(host, 'restore-check.sh'), dump], {
+        cwd: host,
+        env: { ...process.env, POSTGRES_CONTAINER: container.getId() },
+        stdio: 'ignore',
+      });
+      const firstExit = new Promise<number | null>((resolve) => first.on('close', resolve));
+      // Barrier: the second run starts only once the first one's container exists, and the first needs seconds more.
+      for (let waited = 0; restoreContainers(host) === '' && waited < 60_000; waited += 250) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      expect(restoreContainers(host)).not.toBe('');
+
+      const second = script(other, 'restore-check.sh', [dump]);
+
+      expect(second.status).toBe(0);
+      expect(await firstExit).toBe(0);
+      expect(restoreContainers(host)).toBe('');
+      expect(restoreContainers(other)).toBe('');
+    }, 180_000);
   });
 
   describe('a dump that carries SQL aimed at the server it runs on', () => {
