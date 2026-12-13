@@ -1,0 +1,15 @@
+# An allowlist: the build receives only what it needs, so a file added to the repository later (a secret,
+# a local note, a cache) stays out of every image unless a line below lets it in.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.base.json
+!apps/*/package.json
+!apps/*/tsconfig*.json
+!apps/*/src
+!packages/*/package.json
+!packages/*/tsconfig*.json
+!packages/*/src
+**/*.spec.ts
+**/*.int-spec.ts

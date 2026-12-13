@@ -1,7 +1,7 @@
 # ADR-0007: A self-hosted VM with Docker Compose instead of managed PaaS
 
 ## Status
-Accepted — 2026-12-02
+Superseded by ADR-0009 — 2026-12-04
 
 ## Context
 TripSight needs four things in production:

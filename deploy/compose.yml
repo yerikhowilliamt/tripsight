@@ -1,0 +1,121 @@
+# The production stack (System Design §3, §8). Run from this folder: `docker compose up -d --wait`.
+# Only caddy publishes ports: Docker's published ports bypass the host firewall, so any other `ports` entry
+# would be public. The spec next to the database package fails if one appears.
+name: tripsight-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
+services:
+  postgres:
+    # The image of docker-compose.yml and the test harness, pinned by digest (System Design §6).
+    image: imresamu/postgis:17-3.5@sha256:35fe7dceda62bfe7d2965b0ba78d915ff9f901b5e0466d633ecc58421b5b5210
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tripsight
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_DB: tripsight
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    # Empty, as in docker-compose.yml: only migrations create objects.
+    tmpfs:
+      - /docker-entrypoint-initdb.d
+    healthcheck:
+      # Over TCP: the image's init server listens on the socket only, and migrations connect over TCP.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U tripsight -d tripsight"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    logging: *logging
+
+  redis:
+    image: redis:7@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
+    restart: unless-stopped
+    # AOF and noeviction: BullMQ state must persist and never be evicted (System Design §9, Redis durability).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *logging
+
+  api:
+    image: ${IMAGE_REPO:?set IMAGE_REPO in deploy/.env}/tripsight-api:${TAG:?set TAG in deploy/.env}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://tripsight:${POSTGRES_PASSWORD}@postgres:5432/tripsight
+      PORT: "3001"
+      METRICS_PORT: "9464"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # node:24-slim has neither curl nor wget.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    logging: *logging
+
+  worker:
+    image: ${IMAGE_REPO:?set IMAGE_REPO in deploy/.env}/tripsight-worker:${TAG:?set TAG in deploy/.env}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://tripsight:${POSTGRES_PASSWORD}@postgres:5432/tripsight
+      REDIS_URL: redis://redis:6379
+      METRICS_PORT: "9464"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.METRICS_PORT+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    logging: *logging
+
+  caddy:
+    image: caddy:2@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    restart: unless-stopped
+    # TCP only: HTTP/3 (UDP 443) is off, so one firewall rule less to get wrong (System Design §8).
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates: losing this volume means asking Let's Encrypt again, which has rate limits.
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      # Caddy's admin API listens on 127.0.0.1:2019 inside the container only. It answers before the Caddyfile is
+      # loaded, so ask for the HTTP app: it exists only once the proxy has its configuration.
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/apps/http"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    logging: *logging
+
+volumes:
+  pg-data:
+  redis-data:
+  caddy-data:
+  caddy-config:

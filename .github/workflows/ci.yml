@@ -4,8 +4,9 @@ on:
   push:
     branches: [dev, main]
   pull_request:
+  workflow_dispatch:
 
-# The token can only read the repository: no step publishes, comments or pushes.
+# Read-only by default. Only the images job may write, and only to GHCR packages.
 permissions:
   contents: read
 
@@ -27,3 +28,26 @@ jobs:
       # Starts PostGIS and Redis with Testcontainers on the runner's Docker.
       - run: npm run test:integration
       - run: npm run build
+
+  images:
+    needs: check
+    # Images are built only for checked commits on dev and main, or when started by hand.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # linux/amd64 only until the move to Oracle (ADR-0009). GHCR rejects upper case in a name, and the
+      # owner comes from the run's context, so no committed file names it.
+      - run: |
+          for app in api worker; do
+            image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/tripsight-$app:$GITHUB_SHA"
+            docker build --platform linux/amd64 --target "$app" -t "$image" .
+            docker push "$image"
+          done

@@ -14,8 +14,9 @@ Add every new ADR as the last row.
 | [0004](0004-modular-monolith-api-and-worker.md) | A modular monolith with separate api and worker processes | Accepted — 2026-12-02 |
 | [0005](0005-kysely-and-sql-migrations-instead-of-prisma.md) | Kysely and SQL migrations instead of Prisma | Accepted — 2026-12-02 |
 | [0006](0006-bullmq-for-job-queues.md) | BullMQ on Redis for job queues | Accepted — 2026-12-02 |
-| [0007](0007-self-hosted-vm-with-docker-compose.md) | A self-hosted VM with Docker Compose instead of managed PaaS | Accepted — 2026-12-02 |
+| [0007](0007-self-hosted-vm-with-docker-compose.md) | A self-hosted VM with Docker Compose instead of managed PaaS | Superseded by ADR-0009 — 2026-12-04 |
 | [0008](0008-archive-is-authoritative-live-is-provisional.md) | The archive is authoritative; live data is provisional | Accepted — 2026-12-02 |
+| [0009](0009-contabo-vps-first-oracle-later.md) | A Contabo VPS first, Oracle Always Free later | Accepted — 2026-12-04 |
 
 ## Conventions
 

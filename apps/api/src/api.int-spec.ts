@@ -119,7 +119,7 @@ describe('api process', () => {
 
   beforeAll(async () => {
     postgis = await startPostgis();
-  });
+  }, 180_000);
 
   afterEach(() => {
     for (const app of started.splice(0)) app.signal('SIGKILL');

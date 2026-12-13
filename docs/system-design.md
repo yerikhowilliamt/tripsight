@@ -1,6 +1,6 @@
 # System Design: TripSight
 
-**Version:** 1.2 · **Date:** 2026-12-02 · **Status:** Approved (v1.2, 2026-12-02) · **Implements:** [PRD v1.1](prd.md)
+**Version:** 1.4 · **Date:** 2026-12-04 · **Status:** Approved (v1.4, 2026-12-04) · **Implements:** [PRD v1.3](prd.md)
 
 ## 1. Overview
 
@@ -23,7 +23,7 @@ TripSight loads the Dutch rail archive, captures the live GTFS-Realtime feed, re
 | Live feed | A snapshot of about 1.8 MB, with about 3.3k trips and about 50k stop updates, refreshed about every 30 s; no SLA | Measured 2026-12-02 |
 | Query latency | p95 < 500 ms per dashboard endpoint *(initial)* | NFR-1 |
 | Live freshness | Observation stored < 2 min after the snapshot *(initial)* | NFR-2 |
-| Cost | EUR 0 per month; at most about EUR 5 on the fallback host | NFR-7 |
+| Cost | At most about EUR 10 per month plus the domain's yearly fee; only the domain's fee after a move to Oracle Always Free | NFR-7 |
 | Timeline | Live by 2027-02-28, one developer, about 3–4 h per weekday | PRD G6 |
 | Team skills | TypeScript, NestJS, PostgreSQL | Author's background |
 
@@ -41,7 +41,7 @@ flowchart LR
     RT[OVapi GTFS-RT<br/>trainUpdates.pb]
   end
 
-  subgraph VM["Oracle VM — Docker Compose"]
+  subgraph VM["Contabo VPS — Docker Compose"]
     CADDY[Caddy<br/>TLS, reverse proxy]
     API[api<br/>NestJS HTTP]
     WORKER[worker<br/>NestJS + BullMQ]
@@ -175,19 +175,19 @@ The mapping tables are replaced in one transaction. The 1.3 GB `stop_times.txt` 
 | Database | PostgreSQL 17 + PostGIS | Range partitioning, BRIN, `COPY`, window functions, geometry | One engine does everything, so one bad query can hurt every page | A separate analytics engine (ClickHouse, DuckDB): faster scans, but a second datastore to operate, and it would hide the PostgreSQL tuning this project exists to show |
 | Data access | Kysely + SQL migrations, no ORM ([ADR-0005](adrs/0005-kysely-and-sql-migrations-instead-of-prisma.md)) | Partitioned tables, `COPY`, PostGIS types and rollup SQL are first-class | More SQL to write and review by hand | Prisma: weak or no support for every item in the "Why" column |
 | Queue | BullMQ + Redis ([ADR-0006](adrs/0006-bullmq-for-job-queues.md)) | Job schedulers, retries with backoff, per-queue concurrency, a progress API | A second datastore to run; Redis must persist (AOF, `noeviction`) | pg-boss: one store fewer and enqueueing in the same transaction, but less common in job postings and no Redis experience to show |
-| Hosting | Oracle Always Free VM + Docker Compose; Hetzner as the fallback ([ADR-0007](adrs/0007-self-hosted-vm-with-docker-compose.md)) | EUR 0, 200 GB disk (the full dataset fits), 12 GB RAM | Self-managed backups, patches and TLS; a single point of failure; Oracle may reclaim an idle VM | Free PaaS: none runs an always-on worker; free databases are 0.5–1 GB, or expire |
+| Hosting | Contabo Cloud VPS 20 + Docker Compose; Oracle Always Free later, if its sign-up succeeds ([ADR-0009](adrs/0009-contabo-vps-first-oracle-later.md), keeping the Compose model of [ADR-0007](adrs/0007-self-hosted-vm-with-docker-compose.md)) | Paid with PayPal, so it runs from about 2026-12-30 with no payment card; about 6 vCPU, 12 GB RAM, 100 GB disk (checked at purchase) | At most about EUR 10 a month until the move; self-managed backups, patches and TLS; a single point of failure; 100 GB may not hold the backfill (decided before it starts) | Waiting for Oracle, the later target: no capture before operating day 2027-01-01. Free PaaS: none runs an always-on worker; free databases are 0.5–1 GB, or expire |
 | Truth model | Archive authoritative, live provisional ([ADR-0008](adrs/0008-archive-is-authoritative-live-is-provisional.md)) | Recent days have figures while the archive month is pending, and the switch to the archive is explicit | Recent figures can change when the archive arrives | Live only: incomplete. Archive only: a month blind |
 | Web | Next.js, MapLibre GL, ECharts, shadcn/ui + Tailwind, on Vercel Hobby | Known stack; MapLibre needs no token; ECharts handles heatmaps and long series | A second host to configure | Serving the web app from the VM: one less host, but more load and more operations on the VM |
 | Tests | Jest + Testcontainers (`imresamu/postgis` image, PostgreSQL 17, pinned by digest) | Database guarantees are proven on the real engine (NFR-4) | Slower tests; Docker needed in CI | Mocks or SQLite: they cannot prove `ON CONFLICT`, partition routing or PostGIS behaviour |
 | Observability | pino → stdout; prom-client `/metrics`; Grafana Alloy → Grafana Cloud Free | Managed dashboards at no cost, with 10k series and 14 days of retention | Data leaves the VM; only 14 days of history | Self-hosted Prometheus and Grafana: more memory and more operations on the same VM |
-| CI/CD | GitHub Actions; images on GHCR; deploy started by hand over SSH | Simple, visible, free for public repositories | Deploys are not continuous | Push-to-deploy: unnecessary for one developer |
+| CI/CD | GitHub Actions; images for `linux/amd64` on GHCR (arm64 added before the move to Oracle); deploy started by hand over SSH | Simple and visible. The repository is private: GitHub Free includes USD 12 of hosted-runner usage a month, about 2,000 minutes of a standard Linux runner at USD 0.006 a minute, and blocks further runs when no payment method is on file. GitHub states that container registry storage and bandwidth are currently free (documentation read 2026-12-04) | Deploys are not continuous; a busy month of CI can use up the included usage | Push-to-deploy: unnecessary for one developer |
 
 ## 7. Scaling & Cost Considerations
 
 **Storage.**
 - About 180M stops at roughly 150–200 bytes per row, plus indexes, is an estimated **40–60 GB**. This is an estimate and is measured during the first backfill.
 - Observations and rollups add a few GB a year.
-- That fits the 200 GB disk with room to spare.
+- That fits the 200 GB disk of Oracle Always Free with room to spare, but leaves little room on the 100 GB disk of the first host. Whether to upgrade the first host or move before the archive backfill is decided before the backfill starts.
 - Retention: no data is deleted. A retention policy is written when the disk passes 50% (bootstrap decision).
 
 **Partitioning.**
@@ -206,13 +206,15 @@ The mapping tables are replaced in one transaction. The 1.3 GB `stop_times.txt` 
 **When this design stops fitting:**
 1. **Many concurrent visitors.** Add a CDN cache in front of the API; responses can already be cached by HTTP headers.
 2. **Data growing faster than about 2M rows a month** (for example, adding buses). Revisit partition size and the rollup grain.
-3. **The VM reclaimed or too small.** Move the same Compose stack to Hetzner.
+3. **The host too small, or reclaimed after the move to Oracle.** Move the same Compose stack to a larger plan or another host, with a full dump and a copy of the file cache (§8).
 
 None of these is expected before launch.
 
 **Cost.**
-- EUR 0 on Oracle Always Free, Vercel Hobby and Grafana Cloud Free.
-- The fallback is a small Hetzner VPS, about EUR 4–5 a month. The price is not verified (PRD OQ-5).
+- The first host, a Contabo Cloud VPS 20 paid with PayPal, costs at most about EUR 10 a month. The price is not verified; it is checked at purchase.
+- Vercel Hobby, Grafana Cloud Free and the Backblaze B2 free tier (§8) cost EUR 0.
+- The domain is a yearly fee; its price is not verified, and it is checked at purchase.
+- A move to Oracle Always Free leaves only the domain's fee (PRD OQ-5).
 
 ## 8. Security Considerations
 
@@ -230,11 +232,15 @@ None of these is expected before launch.
   - Only Caddy listens on public ports.
   - PostgreSQL, Redis and `/metrics` stay on the internal Compose network.
   - SSH accepts keys only.
-  - The OCI security list and the host firewall allow only ports 22, 80 and 443.
+  - The host firewall, and the provider's firewall where it offers one, allow only ports 22, 80 and 443.
+  - Docker's published ports bypass the host firewall, so no service except Caddy publishes a port.
+  - The host pulls the private images from GHCR with a classic personal access token limited to `read:packages`, kept only on the host.
 - **Backups.**
   - Archive data can be rebuilt from the cached source files.
-  - **Observations, ingestion runs and reconciliation results cannot be rebuilt.** A nightly `pg_dump` of only those tables goes to storage outside the VM.
-  - The planned target is Oracle Object Storage on the Always Free tier. Its free quota is not verified (§9).
+  - **Observations, ingestion runs and reconciliation results cannot be rebuilt.** A nightly `pg_dump` holds the whole schema and the data of every table except the large ones that can be rebuilt: `archive_*` and `stats_*`. The data of `station`, `operator`, `gtfs_*` and `disruption*` stays in the dump: a restored `succeeded` run blocks a reload of its file (§5.1), and the operator mapping is seeded by hand. A table added later is backed up unless it is added to that list.
+  - After a restore from this dump, the archive runs are still `succeeded` while `archive_*` is empty. Reloading the archive first removes those runs. That step deletes data, needs the project owner's approval each time, and is scripted with the archive loader. `stats_*` is rebuilt by the rollup job after the reload.
+  - A move to another host does not use this dump: it uses a full `pg_dump` of every table, copied directly between the hosts, together with the file cache, so no source file is downloaded again.
+  - The dump is uploaded with `rclone` to a Backblaze B2 bucket on the free tier (10 GB; the terms are not verified). The bucket's key is limited to that bucket and kept only on the host.
 - **Third-party terms.**
   - Requests to OVapi send a `User-Agent` that names TripSight and a contact URL, and never a personal email address.
   - TripSight presents itself as an independent project, never as a transit agency.
@@ -242,9 +248,9 @@ None of these is expected before launch.
 
 ## 9. Open Questions / Risks
 
-- **Live-to-archive mapping coverage** (PRD OQ-1). If many live trips do not map, reconciliation loses meaning. The first spike measures coverage before FR-2 is built.
-- **Oracle idle reclaim and A1 capacity** (PRD OQ-5). Mitigation: the Compose stack must also run on the fallback host from day one, with no Oracle-specific services.
-- **Backup target.** The Oracle Object Storage free quota is not verified. If it is not free, use a backup bucket on another free tier, or a local copy of the dump (lower guarantee). Decide before production data exists.
+- **Live-to-archive mapping coverage** (PRD OQ-1). Answered by the [mapping spike](spikes/oq1-mapping-coverage.md): about 98.70% of stop updates map to the full key. The unmapped share stays a metric, and the IDs go to `live_unmapped`.
+- **The move to Oracle Always Free** (PRD OQ-5). Production starts on a Contabo VPS and moves to Oracle if that sign-up succeeds, by a full dump and a copy of the file cache (§8), at a quiet hour for the trains. Mitigation: the Compose stack holds nothing specific to either provider, and arm64 images are added before the move. After the move, Oracle can reclaim an idle VM; a reclaim means moving back to a paid VPS the same way.
+- **Backup target.** Decided: Backblaze B2 (§8). Its free-tier terms (10 GB, no payment card) are checked when the account is created, before production data exists.
 - **Backfill duration.** Not measured yet. If it is far over NFR-3, consider loading through `COPY` directly into partitions with indexes built after the load (a measured change).
 - **Rollup grain.** The proposal is (operating day, station, operator) for the overview and operator pages, and (month, station, day of week, hour) for heatmaps. The ERD fixes it; the performance milestone validates it.
 - **Redis durability.** BullMQ state (including run progress mirrored from PostgreSQL) needs AOF persistence and `maxmemory-policy noeviction`. PostgreSQL stays the source of truth for run progress, so losing Redis loses only queued jobs, which are re-enqueued from runs not yet finished.
@@ -256,6 +262,8 @@ None of these is expected before launch.
 
 ## Change notes
 
+- **v1.4 (2026-12-04):** §8 Backups: the nightly dump keeps the data of `station`, `operator`, `gtfs_*` and `disruption*` and leaves out only `archive_*` and `stats_*`, because a restored `succeeded` run blocks the reload of its file and the operator mapping is seeded by hand. Reloading the archive after a restore needs a destructive step. A move between hosts uses a full dump and a copy of the file cache, not the nightly dump (§7, §8, §9). §2 and §7 count the domain's yearly fee. §9 records PRD OQ-1 as answered. Approved by the project owner.
+- **v1.3 (2026-12-04):** follows PRD v1.2 and ADR-0009. Production starts on a Contabo Cloud VPS 20 paid with PayPal and moves to Oracle Always Free if that sign-up succeeds (§2 Cost, §3 diagram, §6 Hosting, §7, §9). Images are built for `linux/amd64` only until that move, and §6 CI/CD states GitHub's limits for a private repository. §8 names the host's and the provider's firewall instead of the OCI security list, states what the nightly dump holds, and sets Backblaze B2 as the backup target. The v1.2 note says the production VM is arm64; that no longer holds, because the first host is amd64. The PostGIS image choice stands: the pinned image is published for both. Approved by the project owner.
 - **v1.2 (2026-12-02):** the PostGIS container image is `imresamu/postgis` instead of `postgis/postgis` (§6, Tests). `postgis/postgis` is published for amd64 only (checked 2026-12-02 on the `17-3.5`, `17-3.6` and `18-3.6` tags), while the development machine and the production VM are arm64. The same image is used for local runs, tests and production. Approved by the project owner.
 - **v1.1 (2026-12-02):** follows PRD v1.1. The `live-map` module gains the running-train list and the route progress of one train (FR-9), and the live map's polling (§5) covers both. No schema change: both read the existing `observation` rows. Approved by the project owner.
 
