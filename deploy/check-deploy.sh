@@ -38,7 +38,8 @@ curl -sf "http://$registry/v2/" >/dev/null || { echo "FAIL  the local registry d
 
 docker build -q --target api -t "$registry/tripsight-api:check-a" "$repo" >/dev/null
 docker build -q --target worker -t "$registry/tripsight-worker:check-a" "$repo" >/dev/null
-# The migration names sort after the last real one, which Kysely requires; C is built on B because B's migration
+# The migration names sort after every real one, now and later, which Kysely requires (a migration added after the
+# last executed one must sort after it); C is built on B because B's migration
 # is in the database by then, and a worker that lacks it would fail for that reason instead of the injected one.
 derive() {
   local base=$1 name=$2 body=$3 new=$4 context
@@ -48,8 +49,8 @@ derive() {
     | docker build -q -t "$registry/tripsight-worker:check-$new" -f - "$context" >/dev/null
   rm -rf "$context"
 }
-derive a 20261213000000_check_noop 'exports.up = async () => {}; exports.down = async () => {};' b
-derive b 20261213000100_check_fails 'exports.up = async () => { throw new Error("injected failure"); }; exports.down = async () => {};' c
+derive a 99991231000000_check_noop 'exports.up = async () => {}; exports.down = async () => {};' b
+derive b 99991231000100_check_fails 'exports.up = async () => { throw new Error("injected failure"); }; exports.down = async () => {};' c
 for t in b c; do docker tag "$registry/tripsight-api:check-a" "$registry/tripsight-api:check-$t"; done
 for t in a b c; do
   docker push -q "$registry/tripsight-api:check-$t" >/dev/null
