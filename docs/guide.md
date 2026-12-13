@@ -63,7 +63,7 @@ packages/
 docs/            The documents listed in §1
 docker-compose.yml   The local development stack
 Dockerfile           The api and worker images (targets `api` and `worker`)
-deploy/              The production stack: compose.yml, Caddyfile, .env.example, smoke.sh, deploy.sh, check-deploy.sh (ADR-0009)
+deploy/              The production stack: compose.yml, Caddyfile, .env.example, smoke.sh, deploy.sh, check-deploy.sh, backup.sh, restore-check.sh (ADR-0009); backups/ holds a dump only while backup.sh runs and is git-ignored
 ```
 
 ## 4. Tech Stack
@@ -204,7 +204,7 @@ An approval covers only the items it names.
   ```
   30 2 * * * cd /home/<user>/deploy && ./backup.sh 2>&1 | logger -t tripsight-backup
   ```
-  The result is in `journalctl -t tripsight-backup`. Nothing alerts on a failed night until the observability milestone (M2).
+  The result is in `journalctl -t tripsight-backup`. Nothing alerts on a failed night until alerting is set up.
 - **Restore check.** `./restore-check.sh <dump>` restores the dump into a throwaway PostgreSQL container and compares the row count of every table with what the dump itself holds (one line per table, `ok` or `MISMATCH`). Restoring runs the SQL inside the dump as the server's superuser, and the dump comes from the bucket, so the container is started from the image of the stack's own `postgres` (same server version) with `--network none`, no bind mount, none of the stack's environment, and limits of 256 processes, 2 GB of memory (no swap), 1 CPU and 10 MB of log, and is removed when the script ends, also when it fails. Its data directory is the image's own anonymous volume on the host's disk, like `pg-data`: the restored data needs that much free space, the volume is removed with the container, and a run killed by `SIGKILL` leaves both until the next run removes them (it removes a container of this script whose process is gone, and leaves one whose process is alive; the check is made as the same user that runs the script, so run it always as one user, the one of the cron entry). The stack's `postgres` is only read, in a read-only session, to see whether it holds data: a dump with no rows at all while the database has some (a schema-only dump) fails. The dump's own data is the reference for the counts because the real database keeps changing once the live capture writes to it, so the check proves that the dump restores completely, not that it holds every row of the database at this moment. The script accepts only the database name `tripsight_restore_check` (the second argument exists so that this can be shown) and refuses any other name before it runs a single command. It exits 1 on any mismatch. `archive_*` and `stats_*` appear with `dump=0 restore=0`: they exist in the restore without rows. It needs about 10 seconds to start the container, and the image of the running `postgres` must be on the host (it is).
 - To check the newest copy on the remote, as the user that runs Docker, in `deploy/`:
   ```
@@ -215,7 +215,7 @@ An approval covers only the items it names.
   rc copyto "$REMOTE/<name from the list>" "/backups/<name>"
   ./restore-check.sh "backups/<name>" && rm "backups/<name>"
   ```
-- **Restoring for real** (after a loss of data or of the host) deletes whatever is in the target database, so it needs the project owner's approval each time. On a host with the stack's `postgres` up and an empty `tripsight` database (before the first migration): `docker compose up -d --wait postgres`, then `docker exec -i "$(docker compose ps -q postgres)" sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error --no-owner' < backups/<name>`, then `./deploy.sh <tag>`. The dump carries `kysely_migration`, so the migrations that ran are not run again. After a restore `archive_*` and `stats_*` are empty although the archive runs are still `succeeded`. Reloading the archive after a loss of the host (the file cache is lost with it) is decided in M3, before the backfill; this guide describes no archive reload step. A move to another host does not use this dump (System Design §8).
+- **Restoring for real** (after a loss of data or of the host) deletes whatever is in the target database, so it needs the project owner's approval each time. On a host with the stack's `postgres` up and an empty `tripsight` database (before the first migration): `docker compose up -d --wait postgres`, then `docker exec -i "$(docker compose ps -q postgres)" sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error --no-owner' < backups/<name>`, then `./deploy.sh <tag>`. The dump carries `kysely_migration`, so the migrations that ran are not run again. After a restore `archive_*` and `stats_*` are empty although the archive runs are still `succeeded`. Reloading the archive after a loss of the host (the file cache is lost with it) is decided before the archive backfill starts; this guide describes no archive reload step. A move to another host does not use this dump (System Design §8).
 - The tests are `packages/db/src/backup.int-spec.ts`, on a PostGIS container, with a local folder as the rclone remote. No test calls B2.
 
 **First deploy on a new host** (the first production deploy). Every step runs on the host or changes a resource outside this repository, so each one needs the project owner's approval before it runs.
