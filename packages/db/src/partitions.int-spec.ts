@@ -1,5 +1,6 @@
 import { sql, type Insertable, type Kysely } from 'kysely';
 import { createDatabase } from './database';
+import { ensureObservationPartitions } from './partitions';
 import { startPostgis, type PostgisContainer } from './testing/postgis-container';
 import type { Database, ObservationTable } from './types';
 
@@ -40,7 +41,7 @@ describe('observation partitions', () => {
     await db.destroy();
   });
 
-  // Partitions are created by the monthly maintenance job, which does not exist yet: the test makes its own.
+  // The tests outside the ensureObservationPartitions block make their own partition, so that they test only routing.
   async function createDecember2026(): Promise<void> {
     await sql`CREATE TABLE observation_2026_12 PARTITION OF observation
       FOR VALUES FROM ('2026-12-01') TO ('2027-01-01')`.execute(db);
@@ -87,5 +88,109 @@ describe('observation partitions', () => {
     const stored = await db.selectFrom('observation').select(['train_number', 'station_code']).execute();
 
     expect(stored).toHaveLength(3);
+  });
+
+  describe('ensureObservationPartitions', () => {
+    interface Partition {
+      name: string;
+      bounds: string;
+    }
+
+    async function partitions(): Promise<Partition[]> {
+      const { rows } = await sql<Partition>`
+        SELECT c.relname AS name, pg_get_expr(c.relpartbound, c.oid) AS bounds
+        FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = 'observation'::regclass ORDER BY c.relname`.execute(db);
+      return rows;
+    }
+
+    it('creates the current and the next month on 2026-12-14', async () => {
+      const created = await ensureObservationPartitions(db, '2026-12-14');
+
+      expect(created).toEqual(['observation_2026_12', 'observation_2027_01']);
+      expect(await partitions()).toEqual([
+        { name: 'observation_2026_12', bounds: "FOR VALUES FROM ('2026-12-01') TO ('2027-01-01')" },
+        { name: 'observation_2027_01', bounds: "FOR VALUES FROM ('2027-01-01') TO ('2027-02-01')" },
+      ]);
+    });
+
+    it('has January on 2026-12-31', async () => {
+      await ensureObservationPartitions(db, '2026-12-31');
+
+      expect((await partitions()).map((p) => p.name)).toContain('observation_2027_01');
+    });
+
+    it('a second run creates nothing and fails nothing', async () => {
+      await ensureObservationPartitions(db, '2026-12-14');
+
+      expect(await ensureObservationPartitions(db, '2026-12-14')).toEqual([]);
+      expect(await partitions()).toHaveLength(2);
+    });
+
+    it('creates only the month that is missing', async () => {
+      await createDecember2026();
+
+      expect(await ensureObservationPartitions(db, '2026-12-14')).toEqual(['observation_2027_01']);
+    });
+
+    it('still rejects a row two months ahead', async () => {
+      await ensureObservationPartitions(db, '2026-12-14');
+
+      await expect(insert(observation({ operating_day: '2027-02-01' }))).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('crosses the year on 2027-12-15', async () => {
+      await ensureObservationPartitions(db, '2027-12-15');
+
+      expect(await partitions()).toEqual([
+        { name: 'observation_2027_12', bounds: "FOR VALUES FROM ('2027-12-01') TO ('2028-01-01')" },
+        { name: 'observation_2028_01', bounds: "FOR VALUES FROM ('2028-01-01') TO ('2028-02-01')" },
+      ]);
+    });
+
+    it.each(['2026-12', '14-12-2026', '2026-13-01', '2026-02-30', "2026-12-14'; DROP TABLE observation; --", ''])(
+      'rejects the malformed date %j before any SQL runs',
+      async (today) => {
+        await expect(ensureObservationPartitions(db, today)).rejects.toThrow(/YYYY-MM-DD/);
+        expect(await partitions()).toEqual([]);
+      },
+    );
+
+    it('a second caller waits for the first and then creates nothing', async () => {
+      const lockWaiters = async (): Promise<number> => {
+        const { rows } = await sql<{ n: string }>`
+          SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`.execute(db);
+        return Number(rows[0]?.n);
+      };
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let inside!: () => void;
+      const firstIsInside = new Promise<void>((resolve) => {
+        inside = resolve;
+      });
+
+      // The first caller has created both partitions but has not committed.
+      const first = db.transaction().execute(async (trx) => {
+        const created = await ensureObservationPartitions(trx, '2026-12-14');
+        inside();
+        await held;
+        return created;
+      });
+      await firstIsInside;
+      const second = ensureObservationPartitions(db, '2026-12-14');
+      // Barrier: the second caller is queued on the lock, so its existence check cannot have run yet.
+      const deadline = Date.now() + 10_000;
+      while ((await lockWaiters()) === 0) {
+        if (Date.now() > deadline) throw new Error('the second caller never waited for the lock');
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      release();
+
+      expect(await first).toEqual(['observation_2026_12', 'observation_2027_01']);
+      expect(await second).toEqual([]);
+      expect(await partitions()).toHaveLength(2);
+    });
   });
 });
