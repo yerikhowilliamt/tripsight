@@ -3,6 +3,7 @@ import { Queue, Worker, type DefaultJobOptions, type Processor } from 'bullmq';
 import { Redis } from 'ioredis';
 import { Counter, Gauge, Histogram } from 'prom-client';
 import { REDIS } from '../redis.provider';
+import { timed } from './timed';
 
 export const QUEUES = 'QUEUES';
 
@@ -80,17 +81,13 @@ export class QueueRegistry implements BeforeApplicationShutdown {
 
   register(name: string, processor: Processor): Queue {
     const queue = new Queue(name, { connection: this.connection, defaultJobOptions: DEFAULT_JOB_OPTIONS });
-    // Timed here, not from the job's timestamps: BullMQ sets finishedOn only on the last attempt, so a failed
-    // attempt that is retried would leave no sample.
-    const timed: Processor = async (job, token) => {
-      const start = performance.now();
-      try {
-        return (await processor(job, token)) as unknown;
-      } finally {
-        jobDuration.observe({ queue: name }, (performance.now() - start) / 1000);
-      }
-    };
-    const worker = new Worker(name, timed, { connection: this.connection });
+    const worker = new Worker(
+      name,
+      timed(processor, (seconds) => {
+        jobDuration.observe({ queue: name }, seconds);
+      }),
+      { connection: this.connection },
+    );
     const logError = (error: Error): void => {
       this.logger.warn(`${name}: ${error.message}`);
     };

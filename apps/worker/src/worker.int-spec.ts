@@ -1,7 +1,8 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { createServer, type AddressInfo } from 'node:net';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import { createDatabase } from '@tripsight/db';
 import { startPostgis, type PostgisContainer } from '@tripsight/db/src/testing/postgis-container';
 import { Queue } from 'bullmq';
@@ -378,6 +379,43 @@ describe('worker process', () => {
       expect(body).not.toMatch(/^queue_jobs\{/m);
       expect(health.status).toBe(200);
     } finally {
+      await ownRedis.stop().catch(() => undefined);
+    }
+  });
+
+  it('bounds a scrape while Redis is frozen, and serves the queue series again once it recovers', async () => {
+    const ownRedis = await new GenericContainer(REDIS_IMAGE)
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start();
+    const docker = (command: 'pause' | 'unpause'): Promise<unknown> =>
+      promisify(execFile)('docker', [command, ownRedis.getId()]);
+    let paused = false;
+    try {
+      const { app, metricsPort } = await startWorker({
+        REDIS_URL: `redis://${ownRedis.getHost()}:${String(ownRedis.getMappedPort(6379))}`,
+      });
+      await app.waitFor('"msg":"observation partitions ensured');
+      const metricsUrl = `http://127.0.0.1:${String(metricsPort)}/metrics`;
+
+      // Paused, Redis keeps its connections open but answers nothing, so the connection stays ready and only the
+      // time limit on the counts can end the scrape. A hung scrape ends in the abort, which fails the test.
+      await docker('pause');
+      paused = true;
+      const frozen = await fetch(metricsUrl, { signal: AbortSignal.timeout(10_000) });
+      const frozenBody = await frozen.text();
+      expect(frozen.status).toBe(200);
+      expect(frozenBody).toMatch(/^process_resident_memory_bytes \d+/m);
+      expect(frozenBody).not.toMatch(/^queue_jobs\{/m);
+
+      await docker('unpause');
+      paused = false;
+      await eventually(
+        async () => /^queue_jobs\{queue="maintenance",state="waiting"\} \d+$/m.test(await (await fetch(metricsUrl)).text()),
+        'the queue series after Redis recovered',
+      );
+    } finally {
+      if (paused) await docker('unpause').catch(() => undefined);
       await ownRedis.stop().catch(() => undefined);
     }
   });
