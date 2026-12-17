@@ -8,6 +8,7 @@
     "@tripsight/db": "0.0.0",
     "bullmq": "6.7.14",
     "ioredis": "6.1.1",
+    "kysely": "0.29.9",
     "nestjs-pino": "5.3.2",
     "pino": "10.4.0",
     "pino-http": "11.0.0",
