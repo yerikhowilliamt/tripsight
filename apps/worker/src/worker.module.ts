@@ -3,6 +3,8 @@ import { LoggerModule } from 'nestjs-pino';
 import type { WorkerConfig } from './config';
 import { databaseProviders } from './database.provider';
 import { loggerParams } from './logger';
+import { PartitionsJob } from './maintenance/partitions.processor';
+import { queueProviders } from './queues/queues.module';
 import { redisProviders } from './redis.provider';
 
 @Module({})
@@ -12,7 +14,12 @@ export class WorkerModule {
     return {
       module: WorkerModule,
       imports: [LoggerModule.forRoot(loggerParams(config.logLevel))],
-      providers: [...databaseProviders(config.databaseUrl), ...redisProviders(config.redisUrl)],
+      providers: [
+        ...databaseProviders(config.databaseUrl),
+        ...redisProviders(config.redisUrl),
+        ...queueProviders(config.redisUrl),
+        PartitionsJob,
+      ],
     };
   }
 }
